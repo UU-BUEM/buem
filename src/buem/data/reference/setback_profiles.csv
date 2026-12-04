@@ -4,14 +4,12 @@
 # buem.config.reference_values.load_setback_profiles(); applied by
 # buem.config.setback.apply_setback().
 #
-# OFF BY DEFAULT, deliberately. buem's own comfort band already sits at
-# 18-21 degC rather than TABULA's standardized 20-24 degC calculation
-# setpoint, and that lower bound was chosen to represent *observed*
-# occupant behaviour -- a change worth about 17% on its own. Much of what
-# a setback profile represents is therefore already priced into the
-# default band, and stacking one on top double-counts the same behaviour.
-# These profiles exist for scenario work ("what would this stock do under
-# night setback?"), not to be switched on for validation runs.
+# DEFAULT: night_and_away (building_registry.DEFAULT_SETBACK_PROFILE). The
+# default comfort bounds are EN 16798-1 category II (20 degC heating,
+# 26 degC cooling, operative temperature); the profile lowers the heating
+# set-point while occupants sleep or are away, the hourly-method treatment
+# of intermittent heating in ISO 13790 section 13.2.1. Use 'none' for a
+# constant set-point.
 #
 # How a profile is applied, per timestep:
 #

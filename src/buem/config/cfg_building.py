@@ -15,7 +15,7 @@ from buem.buildings.mapping.live_synthesis import (
 from buem.config.attribute_types import AttributeCategory, AttributeSpec, AttrType
 from buem.config.cfg_attribute import ATTRIBUTE_SPECS
 from buem.config.cfg_attribute import cfg as DEFAULT_CFG
-from buem.config.setback import apply_setback
+from buem.config.setback import apply_heating_limit, apply_setback
 
 logger = logging.getLogger(__name__)
 
@@ -360,6 +360,7 @@ class CfgBuilding:
         # synthesis is: this is the one point both the live API path and the
         # config-only path converge on.
         cfg = apply_setback(cfg)
+        cfg = apply_heating_limit(cfg)
 
         # compute aggregated A_ref if absent
         if "A_ref" not in cfg:

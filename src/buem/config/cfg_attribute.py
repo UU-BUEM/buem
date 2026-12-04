@@ -18,11 +18,13 @@ from buem.buildings.mapping.live_synthesis import synthesize_missing_openings
 from buem.config.building_registry import (
     DEFAULT_ARCHETYPE_BY_BUILDING_TYPE,
     DEFAULT_BUILDING_TYPE,
+    DEFAULT_COMFORT_CONTROL,
     DEFAULT_COMFORT_T_LB,
     DEFAULT_COMFORT_T_UB,
     DEFAULT_LATITUDE,
     DEFAULT_LONGITUDE,
     DEFAULT_NUM_PERSONS,
+    DEFAULT_SETBACK_PROFILE,
     DEFAULT_WEATHER_PROVIDER,
     DEFAULT_YEAR,
     HOUSEHOLD_EQUIPMENT_TYPES,
@@ -245,17 +247,24 @@ ATTRIBUTE_SPECS: dict[str, AttributeSpec] = {
             "ModelBUEM._addDhwCooking().",
     ),
     "setback_profile": AttributeSpec(
-        "setback_profile", AttributeCategory.FIXED, AttrType.STR, None,
+        "setback_profile", AttributeCategory.FIXED, AttrType.STR, DEFAULT_SETBACK_PROFILE,
         doc="Name of a heating-setpoint setback profile from "
             "data/reference/setback_profiles.csv ('night_only', "
             "'night_and_away', 'deep'), turning comfortT_lb into an hourly "
             "schedule driven by occ_nothome/occ_sleeping -- ISO 13790 "
-            "section 13 intermittency for the hourly method. None (the "
-            "default) and 'none' both mean a constant setpoint. Off by "
-            "default on purpose: buem's 18-21 degC band already represents "
-            "observed behaviour rather than a standardized calculation "
-            "setpoint, so a setback on top double-counts it. Intended for "
-            "scenario work, not validation runs. See buem.config.setback.",
+            "section 13.2.1 intermittent heating for the hourly method. "
+            "Default 'night_and_away'; 'none' (or None) keeps a constant "
+            "setpoint. An explicitly supplied hourly comfortT_lb takes "
+            "precedence. See buem.config.setback.",
+    ),
+    "heating_limit_T": AttributeSpec(
+        "heating_limit_T", AttributeCategory.FIXED, AttrType.FLOAT, None,
+        doc="Heating-limit temperature [degC]: on calendar days whose mean "
+            "outdoor temperature exceeds it, no heating is delivered (the "
+            "lower comfort bound drops to a 5 degC frost-protection floor; cooling is unaffected), as with "
+            "a heating system switched off outside the heating season. None "
+            "(the default) disables the rule. Composes with setback_profile. "
+            "See buem.config.setback.apply_heating_limit.",
     ),
     "include_dhw": AttributeSpec(
         "include_dhw", AttributeCategory.FIXED, AttrType.BOOL, True,
@@ -360,7 +369,53 @@ ATTRIBUTE_SPECS: dict[str, AttributeSpec] = {
         AttributeCategory.FIXED,
         AttrType.FLOAT,
         1.0,
-        doc="Intermittent heating reduction factor (ISO 13790 §13.2.2). TABULA F_red_htr1: 0.95 (AB/MFH), 0.90 (SFH/TH). 1.0 = no reduction.",
+        doc=(
+            "Intermittent heating reduction factor (ISO 13790 §13.2.2), a seasonal-method "
+            "correction. 1.0 = none; leave at 1.0 when the hourly comfort bounds already "
+            "describe intermittent heating."
+        ),
+    ),
+    "solve_method": AttributeSpec(
+        "solve_method", AttributeCategory.FIXED, AttrType.STR, "iso",
+        doc=(
+            "'iso' (default): the direct hour-by-hour procedure of ISO 13790 Annex C.4, "
+            "no optimisation; 'lp': the year as one linear programme, kept for "
+            "verification. Both return the same loads."
+        ),
+    ),
+    "mass_scheme": AttributeSpec(
+        "mass_scheme", AttributeCategory.FIXED, AttrType.STR, "cn",
+        doc="Mass-node integration: 'cn' (Crank-Nicolson, ISO 13790 Eq. C.4) or 'euler'.",
+    ),
+    "comfort_control": AttributeSpec(
+        "comfort_control", AttributeCategory.FIXED, AttrType.STR, DEFAULT_COMFORT_CONTROL,
+        doc=(
+            "Temperature held within comfortT_lb/ub: 'air', or 'operative' "
+            "(0.3 air + 0.7 surface, ISO 13790 Eq. C.11; the quantity EN 16798-1 set-points refer to)."
+        ),
+    ),
+    "h_tr_em_method": AttributeSpec(
+        "h_tr_em_method", AttributeCategory.FIXED, AttrType.STR, "iso",
+        doc=(
+            "Mass-to-exterior conductance: 'iso' = 1/(1/H_tr,op - 1/H_tr,ms) (ISO 13790 "
+            "§12.2.2), 'direct' = H_tr,op."
+        ),
+    ),
+    "eta_ve_rec": AttributeSpec(
+        "eta_ve_rec", AttributeCategory.FIXED, AttrType.FLOAT, 0.0,
+        doc=(
+            "Heat-recovery efficiency of the ventilation system, in [0, 1). Reduces the "
+            "use-related air change only: H_ve = rho*c*V*(n_air_infiltration + "
+            "n_air_use*(1 - eta_ve_rec)). 0 = no heat recovery."
+        ),
+    ),
+    "sky_radiation": AttributeSpec(
+        "sky_radiation", AttributeCategory.FIXED, AttrType.STR, "iso",
+        doc=(
+            "Thermal radiation to the sky: 'iso' applies ISO 13790 §11.3.5 to every exterior "
+            "window, wall, door and roof (form factor 0.5 vertical, 1 horizontal); "
+            "'windows_only' applies it to windows alone without a form factor."
+        ),
     ),
     "n_air_window_max": AttributeSpec(
         "n_air_window_max",

@@ -36,18 +36,18 @@ DEFAULT_YEAR = 2018
 # ThermalProperties' own dataclass defaults, the matching AttributeSpec
 # defaults, and LOD2Mapper's mapped buildings.
 #
-# These represent *observed occupant behavior*, not a standardized
-# calculation setpoint. TABULA's own `theta_i` (a constant 20 degC across
-# every Dutch archetype) is the setpoint its reference calculation
-# assumes, but real households heat to a lower average indoor temperature
-# and do not hold it around the clock -- a well-documented divergence
-# between calculated and metered consumption. Simulating the standardized
-# setpoint therefore systematically overestimates real demand, so buem's
-# default is the more realistic band. Pass explicit comfortT_lb/comfortT_ub
-# (scalars or per-timestep Series) to model a specific building's own
-# setpoints or a real setback schedule.
-DEFAULT_COMFORT_T_LB = 18.0
-DEFAULT_COMFORT_T_UB = 21.0
+# EN 16798-1:2019, Table B.2, category II for residential spaces: at least
+# 20 degC operative temperature in the heating season and at most 26 degC
+# in the cooling season. They are held as operative temperatures
+# (DEFAULT_COMFORT_CONTROL) and, while occupants sleep or are away, the
+# heating set-point is lowered by DEFAULT_SETBACK_PROFILE (ISO 13790
+# §13.2.1 intermittent heating for the hourly method). Pass explicit
+# comfortT_lb/comfortT_ub (scalars or per-timestep Series), comfort_control
+# and setback_profile to model a specific building's own behaviour.
+DEFAULT_COMFORT_T_LB = 20.0
+DEFAULT_COMFORT_T_UB = 26.0
+DEFAULT_COMFORT_CONTROL = "operative"
+DEFAULT_SETBACK_PROFILE = "night_and_away"
 
 # Default window-to-wall area ratio, applied to each exposed wall when a
 # request supplies no explicit window geometry. Each synthesized window

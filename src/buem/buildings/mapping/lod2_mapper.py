@@ -341,6 +341,7 @@ class LOD2Mapper:
         thermal = ThermalProperties(
             n_air_infiltration=spec.n_air_infiltration,
             n_air_use=n_air_use,
+            eta_ve_rec=spec.eta_ve_rec,
             c_m=spec.c_m,
             h_room=spec.h_room,
             F_sh_hor=spec.F_sh_hor,
@@ -350,7 +351,12 @@ class LOD2Mapper:
             phi_int=spec.phi_int,
             q_w_nd=spec.q_w_nd,
             design_T_min=spec.design_T_min,
-            F_red_htr=spec.F_red_htr,
+            # The archetype's intermittency factor (TABULA F_red_htr1) is a
+            # seasonal-method correction (ISO 13790 §13.2.2). The hourly
+            # solve represents intermittent heating through its hourly
+            # set-points (§13.2.1), so the factor is not passed on: applying
+            # both would count the same effect twice.
+            F_red_htr=1.0,
             # Comfort setpoints are deliberately left at buem's own
             # defaults rather than taken from the matched archetype's
             # `theta_i`. TABULA's theta_i is the setpoint its *reference

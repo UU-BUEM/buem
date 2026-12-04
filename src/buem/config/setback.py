@@ -15,17 +15,14 @@ effect twice.
 hourly series rather than a scalar, so nothing in the solver needs to
 change; this module only builds the series.
 
-Off by default, deliberately
-----------------------------
-buem's default comfort band is 18-21 degC rather than TABULA's
-standardized 20-24 degC calculation setpoint, and that lower bound was
-chosen to represent *observed* occupant behaviour. Much of what a setback
-profile describes is therefore already inside the default band, and
-stacking one on top double-counts it. These profiles exist for scenario
-work -- "what would this stock do under night setback?" -- and should not
-be switched on for a validation run, where a lower setpoint would flatter
-the result while masking the refurbishment-coverage effect that actually
-drives the buem-vs-CBS gap.
+On by default
+-------------
+The default comfort bounds are the EN 16798-1 category II residential
+values (20 degC heating, 26 degC cooling, operative temperature). A
+dwelling is not held at 20 degC while everyone sleeps or is out, so the
+default profile ``night_and_away`` lowers the heating set-point in those
+hours in proportion to the share of occupants asleep or away. Set
+``setback_profile`` to ``"none"`` for a constant set-point.
 """
 
 from __future__ import annotations
@@ -77,9 +74,8 @@ def apply_setback(cfg: dict) -> dict:
     presence signals are missing: a setback that silently did nothing
     would make a scenario run look like it had been applied.
 
-    Raises if ``comfortT_lb`` is already an hourly series, rather than
-    overwriting it: that means a caller supplied its own schedule, and
-    quietly discarding it would lose a deliberate input.
+    An ``comfortT_lb`` that is already an hourly series is a schedule the
+    caller supplied; it takes precedence and is left unchanged.
     """
     profile = resolve_setback_profile(cfg.get("setback_profile"))
     if profile is None:
@@ -87,13 +83,11 @@ def apply_setback(cfg: dict) -> dict:
 
     base_lb = cfg.get("comfortT_lb")
     if isinstance(base_lb, pd.Series | np.ndarray):
-        # ValueError, not TypeError: the type is legitimate, the
-        # combination is not -- two conflicting schedules were supplied.
-        raise ValueError(  # noqa: TRY004
-            "setback_profile was given, but comfortT_lb is already an hourly "
-            "schedule. Supply one or the other, not both -- applying a profile "
-            "on top would discard the schedule the caller set."
+        logger.info(
+            "comfortT_lb is already an hourly schedule; setback_profile %r is not applied.",
+            profile.profile_name,
         )
+        return cfg
     if base_lb is None:
         raise ValueError("setback_profile requires comfortT_lb to be set.")
 
@@ -120,4 +114,47 @@ def apply_setback(cfg: dict) -> dict:
     return cfg
 
 
-__all__ = ["apply_setback", "build_setback_setpoints"]
+#: Lower comfort bound on days above the heating limit: frost protection
+#: only. A day warm enough to pass the limit never brings a dwelling near
+#: it, so in effect no heating is delivered.
+NO_HEATING_LB_C = 5.0
+
+
+def heating_limit_mask(T_e: pd.Series, limit_c: float) -> np.ndarray:
+    """Hours of the calendar days whose mean outdoor temperature exceeds
+    ``limit_c`` (the heating-limit temperature, German *Heizgrenztemperatur*)."""
+    daily_mean = T_e.groupby(T_e.index.normalize()).transform("mean")
+    return (daily_mean > limit_c).to_numpy()
+
+
+def apply_heating_limit(cfg: dict) -> dict:
+    """Switch heating off on warm days when ``cfg["heating_limit_T"]`` is set.
+
+    On every calendar day whose mean outdoor temperature exceeds the limit,
+    the lower comfort bound is replaced by the frost-protection floor
+    :data:`NO_HEATING_LB_C`, so the building floats or is cooled but is not
+    heated, as with a heating system switched off outside the heating season. The upper bound is
+    unchanged. Composes with a setback schedule, which is applied first.
+    A no-op when the attribute is ``None`` (the default).
+    """
+    limit = cfg.get("heating_limit_T")
+    if limit is None:
+        return cfg
+    weather = cfg.get("weather")
+    if not isinstance(weather, pd.DataFrame) or "T" not in weather:
+        raise ValueError("heating_limit_T requires cfg['weather'] with an outdoor temperature column 'T'.")
+    T_e = weather["T"]
+    lb = cfg.get("comfortT_lb")
+    if lb is None:
+        raise ValueError("heating_limit_T requires comfortT_lb to be set.")
+    values = np.broadcast_to(np.asarray(lb, dtype=float), (len(T_e),)).copy()
+    mask = heating_limit_mask(T_e, float(limit))
+    values[mask] = NO_HEATING_LB_C
+    cfg["comfortT_lb"] = pd.Series(values, index=T_e.index, name="comfortT_lb")
+    logger.info("Applied heating limit %.1f degC: no heating on %d of %d days",
+                float(limit), int(mask.sum()) // 24, len(T_e) // 24)
+    return cfg
+
+
+__all__ = ["NO_HEATING_LB_C", "apply_heating_limit", "apply_setback", "build_setback_setpoints",
+           "heating_limit_mask"]

@@ -4,11 +4,12 @@ TABULA Dutch archetype row, built independently of city2tabula's own
 building-to-archetype link (whose reliability could not be verified).
 
 TABULA's published Dutch archetype data itself (``tabula.csv``,
-``Code_Country == "NL"``, 135 rows) is used as-is; its ``U_Wall_1``
-values, converted to Rc = 1/U, match the Dutch Bouwbesluit's historical
-minimum Rc requirements at every checkable period boundary (e.g.
-1975-1991: both give 1.30 m²K/W), which independently validates the
-dataset. The link built here uses only signals independent of
+``Code_Country == "NL"``, 135 rows) is used for the archetype link; its
+opaque ``U_*`` columns equal 1/Rc of the Dutch Bouwbesluit's historical
+minimum construction resistances (e.g. 1975-1991: 1/1.30), i.e. they
+omit the surface resistances. The as-built envelope therefore comes from
+``data/reference/nl_envelope_reference.csv``, which adds them
+(U = 1/(R_si + R_c + R_se), EN ISO 6946). The link built here uses only signals independent of
 city2tabula: the real ``construction_year`` (3D BAG
 ``oorspronkelijkbouwjaar``) and a building_type/neighbour_status derived
 by :mod:`buem.buildings.mapping.nl_building_classifier` (real geometry +

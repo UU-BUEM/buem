@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 import pvlib
 from dotenv import load_dotenv
-from scipy.sparse import csr_matrix, lil_matrix, vstack
+from scipy.sparse import coo_matrix, csr_matrix
 
 from buem.config.validator import validate_cfg
 from buem.thermal import dhw_cooking
@@ -33,14 +33,25 @@ class ModelBUEM:
       floor, windows, doors), occupancy profiles, internal/electrical gains.
     - **Solar gains**: Plane-of-array irradiance via pvlib (isotropic sky model);
       window transmittance and opaque effective collecting area per ISO 13790 §11.3.2.
-    - **Solver**: L1-norm objective (min Σ|Q_HC|) → LP solved by CLARABEL
-      (interior-point, OSQP fallback). Produces sparse Q_HC with exact dead-band
-      zeros when indoor temperature stays within comfort bounds passively.
+    - **Solution methods** (``sim_model(method=...)``, ``cfg['solve_method']``):
+      ``"iso"`` (default) applies the direct hour-by-hour procedure of
+      ISO 13790 Annex C.4 (:mod:`buem.thermal.iso_hourly`) without
+      optimisation; ``"lp"`` solves the year as one linear programme,
+      min Σ|Q_HC| subject to the node equations and the comfort band
+      (CLARABEL, OSQP fallback), and is kept for verification and for window
+      ventilation. The dead band has a single causal solution, so both return
+      the same loads; ``"iso"`` is several times faster.
+    - **Network details** (ISO 13790): mass-to-exterior conductance
+      H_tr,em = 1/(1/H_tr,op − 1/H_tr,ms) (§12.2.2), Crank–Nicolson mass-node
+      integration (Eq. C.4; ``cfg['mass_scheme']``), comfort band applied to
+      the air or the operative temperature (``cfg['comfort_control']``).
     - **MILP path** (experimental): Binary-variable formulation separating
       Q_heat / Q_cool via CBC / GLPK / PuLP.
-    - **Periodicity**: Wrap-around mass-node dynamics (T_m(n-1) → T_m(0))
-      enforce annual-periodic thermal mass temperature without an arbitrary
-      initial condition.
+    - **Periodicity**: the LP closes the year into a cycle (the mass state
+      after the last hour is the state before the first); the direct method
+      reaches the same state by repeating the year until it no longer
+      changes, as EN ISO 13790 prescribes, so no initial mass temperature
+      is assumed.
     """
     CONST: ClassVar[dict[str, float]] = {
         # specific heat transfer coefficient between internal air and surface [kW/m²K]
@@ -259,7 +270,6 @@ class ModelBUEM:
 
             # Aggregated conductance: prefer component-level U, otherwise require per-element U
             b_trans = float(comp_data.get("b_transmission")) if "b_transmission" in comp_data else 1.0
-            total_area = sum(e["area"] for e in parsed)
 
             u_val = comp_data.get("U")
             if u_val is None:
@@ -270,7 +280,7 @@ class ModelBUEM:
                         if "U" not in e or "area" not in e:
                             raise ValueError(f"Element {e.get('id', 'unknown')} in {comp_name} missing U or area")
                         try:
-                            e_b = float(e.get("b_transmission", 1.0))
+                            e_b = float(e.get("b_transmission", b_trans))
                             total_conductance += float(e["U"]) * float(e["area"]) * e_b
                         except (TypeError, ValueError):
                             eid = e.get('id', 'unknown')
@@ -292,7 +302,13 @@ class ModelBUEM:
                     self.bU[comp_name] = float(u_val)
                 except (TypeError, ValueError):
                     raise ValueError(f"components.{comp_name}.U invalid: {u_val}")
-                self.bH[comp_name] = {"Original": self.bU[comp_name] * total_area * b_trans / 1000.0}
+                # Each element keeps its own temperature-adjustment factor
+                # (e.g. b_tr = 0.5 for a ground floor); the component-level
+                # factor only fills in for elements that carry none.
+                b_area = sum(
+                    float(e["area"]) * float(e.get("b_transmission", b_trans)) for e in parsed
+                )
+                self.bH[comp_name] = {"Original": self.bU[comp_name] * b_area / 1000.0}
 
         # build helper lists and windows element list
         self.walls = [e["id"] for e in self.component_elements.get("Walls", [])]
@@ -347,7 +363,12 @@ class ModelBUEM:
         if (n_air_inf + n_air_use) > 10.0:
             logger.warning("Very high air change rate: %.2f /h", n_air_inf + n_air_use)
 
-        H_ve = A_ref * h_room * rho_air * C_air * (n_air_inf + n_air_use) / 3600.0
+        # Heat recovery acts on the use-related (mechanical) air change only
+        # (TABULA; EN ISO 13790 §9.3).
+        eta_rec = float(self.cfg.get("eta_ve_rec", 0.0) or 0.0)
+        if not 0.0 <= eta_rec < 1.0:
+            raise ValueError(f"eta_ve_rec must be in [0, 1), got {eta_rec}")
+        H_ve = A_ref * h_room * rho_air * C_air * (n_air_inf + n_air_use * (1.0 - eta_rec)) / 3600.0
         self.bH.setdefault("Ventilation", {})["Original"] = H_ve
 
         # Optional summer window ventilation (night flushing): the largest
@@ -386,6 +407,75 @@ class ModelBUEM:
                 "gain for this element."
             )
         return float(e["U"])
+
+    # -------- network options --------
+    #: Mass-node integration schemes, see :mod:`buem.thermal.iso_hourly`.
+    MASS_SCHEMES: ClassVar[tuple[str, ...]] = ("euler", "cn")
+    #: Weight of the air temperature in the controlled temperature; the
+    #: remainder is the surface (mean radiant) temperature. ISO 13790
+    #: Eq. C.11 defines the operative temperature as 0.3 air + 0.7 surface.
+    CONTROL_AIR_WEIGHT: ClassVar[dict[str, float]] = {"air": 1.0, "operative": 0.3}
+
+    SKY_RADIATION_MODES = ("iso", "windows_only")
+
+    def _sky_radiation_mode(self) -> str:
+        """``cfg['sky_radiation']``: ``"iso"`` (default) applies ISO 13790
+        §11.3.5 thermal radiation to the sky to every exterior window, wall,
+        door and roof with its form factor; ``"windows_only"`` applies it to
+        windows alone without a form factor (the earlier formulation)."""
+        mode = str(self.cfg.get("sky_radiation") or "iso").lower()
+        if mode not in self.SKY_RADIATION_MODES:
+            raise ValueError(f"sky_radiation must be one of {self.SKY_RADIATION_MODES}, got {mode!r}")
+        return mode
+
+    def _mass_scheme(self) -> str:
+        """Mass-node integration scheme, ``cfg['mass_scheme']``."""
+        scheme = str(self.cfg.get("mass_scheme", "cn")).lower()
+        if scheme not in self.MASS_SCHEMES:
+            raise ValueError(f"mass_scheme must be one of {self.MASS_SCHEMES}, got {scheme!r}")
+        return scheme
+
+    def _control_air_weight(self) -> float:
+        """Air-temperature weight of the temperature held within the comfort
+        band, from ``cfg['comfort_control']`` (``"air"`` or ``"operative"``).
+
+        Comfort standards (EN 16798-1) state set-points as operative
+        temperatures; controlling the air node alone lets cold envelope
+        surfaces lower the mean radiant temperature unnoticed.
+        """
+        mode = str(self.cfg.get("comfort_control", "air")).lower()
+        if mode not in self.CONTROL_AIR_WEIGHT:
+            raise ValueError(
+                f"comfort_control must be one of {tuple(self.CONTROL_AIR_WEIGHT)}, got {mode!r}"
+            )
+        return self.CONTROL_AIR_WEIGHT[mode]
+
+    def _mass_exterior_conductance(self, H_op: float) -> float:
+        """Conductance between the mass node and the exterior, H_tr,em [kW/K].
+
+        ISO 13790 §12.2.2 (Eq. 63) splits the opaque transmission
+        conductance H_tr,op into two conductances in series, mass-to-surface
+        H_tr,ms = h_ms A_m and mass-to-exterior
+        H_tr,em = 1 / (1/H_tr,op - 1/H_tr,ms), so that the surface-to-exterior
+        path through the mass reproduces H_tr,op. ``cfg['h_tr_em_method'] =
+        "direct"`` instead uses H_tr,em = H_tr,op, which makes that path
+        smaller than H_tr,op.
+        """
+        method = str(self.cfg.get("h_tr_em_method", "iso")).lower()
+        if method == "direct" or H_op <= 0.0:
+            return H_op
+        if method != "iso":
+            raise ValueError(f"h_tr_em_method must be 'iso' or 'direct', got {method!r}")
+        H_ms = self.bH_ms
+        if H_ms is None:
+            raise RuntimeError("bH_ms must be set before computing H_tr,em.")
+        if H_op >= H_ms:
+            logger.warning(
+                "Opaque conductance %.4f kW/K is not below the mass-surface "
+                "conductance %.4f kW/K; using H_tr,em = H_tr,op.", H_op, H_ms,
+            )
+            return H_op
+        return 1.0 / (1.0 / H_op - 1.0 / H_ms)
 
     # -------- 5R1C & solar --------
     def _init5R1C(self):
@@ -607,11 +697,23 @@ class ModelBUEM:
             H_windows = 0.0  # No windows = no conductance
         else:
             H_windows = self.bH["Windows"]["Original"]
-        # Window sky radiation correction: ISO 13790 §C.4.2
-        # Φ_r,win [kW] = H_win [kW/K] × R_se [40 m²K/kW] × h_r [0.0045 kW/m²K] × ΔT_sky [K]
-        # Note: R_se × h_r = 40 × 0.0045 = 0.18 (dimensionless product in kW units)
-        # Result: ~0.03 kW constant offset per building (small but physically correct)
-        thermal_rad_win = H_windows * self.bConst["R_se"] * self.bConst["h_r"] * self.bConst["delta_T_sky"]
+        # Thermal radiation to the sky, ISO 13790 §11.3.5:
+        #   Φ_r,k = F_r,k × R_se × U_k × A_k × h_r × Δθ_er
+        # with form factor F_r = 0.5 for vertical and 1 for horizontal surfaces.
+        sky_iso = self._sky_radiation_mode() == "iso"
+        sky_k = self.bConst["R_se"] * self.bConst["h_r"] * self.bConst["delta_T_sky"]  # per kW/K
+        if sky_iso and self.windows:
+            a_hor = a_all = 0.0
+            for e in self.component_elements.get("Windows", []):
+                a = float(e.get("area", 0.0))
+                tilt = e.get("tilt")
+                if (tilt is not None and float(tilt) < 45.0) or e.get("id") == "win_horizontal":
+                    a_hor += a
+                a_all += a
+            f_r_win = (0.5 * (a_all - a_hor) + a_hor) / a_all if a_all > 0 else 0.5
+        else:
+            f_r_win = 1.0
+        thermal_rad_win = H_windows * sky_k * f_r_win
         self.profiles["bQ_sol_Windows"] = self.profiles["bQ_sol_Windows"] - float(thermal_rad_win)
 
         # OPAQUE: Walls, Doors, and Roof — each uses its own component U-value.
@@ -634,7 +736,8 @@ class ModelBUEM:
             else:
                 raise ValueError(f"POA irradiance data missing for opaque element {eid}. Check _calcRadiation output.")
             U_wall_SI = self._resolve_opaque_element_u("Walls", e)
-            wall_q.append(area * alpha * R_se_SI * U_wall_SI * self.F_sh_vert * poa)
+            wall_q.append(area * alpha * R_se_SI * U_wall_SI * self.F_sh_vert * poa
+                          - (0.5 * sky_k * U_wall_SI * area / 1000.0 if sky_iso else 0.0))
 
         # Doors are separate from walls so each uses its own U-value
         for e in self.component_elements.get("Doors", []):
@@ -647,7 +750,8 @@ class ModelBUEM:
             else:
                 raise ValueError(f"POA irradiance data missing for door element {eid}. Check _calcRadiation output.")
             U_door_SI = self._resolve_opaque_element_u("Doors", e)
-            wall_q.append(area * alpha * R_se_SI * U_door_SI * self.F_sh_vert * poa)
+            wall_q.append(area * alpha * R_se_SI * U_door_SI * self.F_sh_vert * poa
+                          - (0.5 * sky_k * U_door_SI * area / 1000.0 if sky_iso else 0.0))
 
         if not wall_q:
             raise ValueError("No wall/door elements found but walls are configured. Check wall element definitions.")
@@ -664,7 +768,9 @@ class ModelBUEM:
             else:
                 raise ValueError(f"POA irradiance data missing for roof {eid}. Check _calcRadiation output.")
             U_roof_element_SI = self._resolve_opaque_element_u("Roof", e)
-            roof_q.append(area * alpha * R_se_SI * U_roof_element_SI * self.F_sh_hor * poa)
+            f_r = 1.0 if (e.get("tilt") is None or float(e.get("tilt")) < 45.0) else 0.5
+            roof_q.append(area * alpha * R_se_SI * U_roof_element_SI * self.F_sh_hor * poa
+                          - (f_r * sky_k * U_roof_element_SI * area / 1000.0 if sky_iso else 0.0))
         if not roof_q:
             raise ValueError("No roof elements found but roofs are configured. Check roof element definitions.")
         self.profiles["bQ_sol_Roof"] = np.sum(np.vstack(roof_q), axis=0)
@@ -752,7 +858,10 @@ class ModelBUEM:
 
         weather_data = self.cfg["weather"]
 
-        df = pd.DataFrame(index=self.times)
+        columns: dict[str, np.ndarray] = {}
+        # Openings share their wall's exact orientation, so plane-of-array
+        # irradiance is computed once per distinct (tilt, azimuth).
+        poa_by_orientation: dict[tuple[float, float], np.ndarray] = {}
         for comp, elems in self.component_elements.items():
             for e in elems:
                 eid = e.get("id")
@@ -760,7 +869,7 @@ class ModelBUEM:
                     continue
                 # Floor faces downward — no direct solar gains; skip POA calculation
                 if comp == "Floor":
-                    df[eid] = 0.0
+                    columns[eid] = np.zeros(len(self.times))
                     continue
 
                 # pvlib surface_tilt convention: 0=horizontal-up, 90=vertical, 180=horizontal-down
@@ -784,6 +893,10 @@ class ModelBUEM:
                     # NO DEFAULT azimuth! Must be specified
                     raise ValueError(f"Azimuth not specified for element {eid} and no default available")
 
+                key = (float(tilt), float(az))
+                if key in poa_by_orientation:
+                    columns[eid] = poa_by_orientation[key]
+                    continue
                 # Use isotropic sky diffuse model: physically bounded at all sun angles
                 # ISO 13790 uses isotropic assumption for opaque + window gains
                 # Perez/haydavies blow up at low elevation angles (winter Netherlands) due to DNI/cos(zenith) ratio
@@ -800,7 +913,10 @@ class ModelBUEM:
                     model="isotropic",
                 )
                 # store POA in kW/m2
-                df[eid] = total["poa_global"].fillna(0) / 1000.0
+                poa = (total["poa_global"].fillna(0) / 1000.0).to_numpy()
+                poa_by_orientation[key] = poa
+                columns[eid] = poa
+        df = pd.DataFrame(columns, index=self.times)
         self._irrad_surf = df
         return df
 
@@ -809,19 +925,24 @@ class ModelBUEM:
         """
         Approximate steady-state design heating load [kW].
 
-        Uses the total aggregated conductance ``H_tot`` and an assumed indoor–
-        outdoor design temperature difference (default 22.917 K unless
-        ``cfg['design_T_min']`` is set).
+        EN 12831-1 form without heating-up allowance:
+        ``H_tot * (theta_int,design - theta_e,design)``, with the design indoor
+        temperature :attr:`DESIGN_INDOOR_T` and the design outdoor temperature
+        ``cfg['design_T_min']`` (TABULA ``Theta_e``; :attr:`DEFAULT_DESIGN_T_MIN`
+        if absent). Used for the optional ``maxLoad`` bound and MILP sizing only.
         """
         # ensure envelope parsed
         if not self.bH:
             self._initEnvelop()
         H_tot = sum(self.bH[c].get("Original", 0.0) for c in self.bH if "Original" in self.bH[c])
-        if "design_T_min" not in self.cfg:
-            deltaT = 22.917  # Default design temperature difference if not specified
-        else:
-            deltaT = 22.917 - float(self.cfg["design_T_min"])
-        return H_tot * deltaT
+        theta_e = float(self.cfg.get("design_T_min", self.DEFAULT_DESIGN_T_MIN))
+        return H_tot * (self.DESIGN_INDOOR_T - theta_e)
+
+    #: Design indoor temperature [degC] of the design heat load (EN 12831-1,
+    #: residential rooms).
+    DESIGN_INDOOR_T = 20.0
+    #: Design outdoor temperature [degC] when the configuration gives none.
+    DEFAULT_DESIGN_T_MIN = -12.0
 
     def _addPara(self):
         """
@@ -984,15 +1105,6 @@ class ModelBUEM:
         """
         n = len(self.timeIndex)
 
-        # Helper to get variable indices
-        def idx_T_air(i): return i
-        def idx_T_m(i): return n + i
-        def idx_T_sur(i): return 2 * n + i
-        def idx_Q_HC(i): return 3 * n + i
-
-        # Prepare equality constraint lists
-        eq_rows, eq_vals = [], []
-
         # Aggregated conductances from self.bH['Original'].
         # Required components raise if missing; optional (Windows, Doors) default to 0.
         for _req in ("Walls", "Roof", "Floor", "Ventilation"):
@@ -1029,12 +1141,11 @@ class ModelBUEM:
 
         # Total transmission conductance and opaque-only mass-node conductance.
         H_tot = H_ve + H_walls + H_roofs + H_floors + H_windows + H_doors
-        # H_tr_em: mass node couples to exterior through opaque components only
-        # (ISO 13790 §12.2.2).  H_ve → air node; H_windows → surface node.
-        H_tr_em = H_walls + H_roofs + H_floors + H_doors
+        H_op = H_walls + H_roofs + H_floors + H_doors
+        H_tr_em = self._mass_exterior_conductance(H_op)
         logger.debug(
-            "H_tot=%.4f kW/K, H_tr_em=%.4f kW/K (mass node), H_ve=%.4f, H_windows=%.4f",
-            H_tot, H_tr_em, H_ve, H_windows,
+            "H_tot=%.4f kW/K, H_op=%.4f, H_tr_em=%.4f kW/K (mass node), H_ve=%.4f, H_windows=%.4f",
+            H_tot, H_op, H_tr_em, H_ve, H_windows,
         )
 
         # Validate minimum transmission conductance
@@ -1053,6 +1164,7 @@ class ModelBUEM:
         H_is = self.bH_is
 
         step = self.stepSize
+        scheme = self._mass_scheme()
 
         # ISO 13790 §C.2 gain distribution fractions
         # f_Am: fraction of radiative gains absorbed by thermal mass
@@ -1075,92 +1187,71 @@ class ModelBUEM:
         if "occ_nothome" not in self.profiles or "occ_sleeping" not in self.profiles:
             raise ValueError("Occupancy profiles not set in self.profiles. Call sim_model or _addPara first.")
 
-        # Per-timestep gain arrays (also forwarded in milp_meta)
-        Q_air_list = np.zeros(n)
-        Q_surface_list = np.zeros(n)
-        Q_mass_list = np.zeros(n)
-        T_e_list = np.zeros(n)
+        # Per-timestep node gains (also forwarded in milp_meta).
+        # Internal gains: occupant metabolic/equipment heat plus electrical
+        # load, both already scaled by real-time occupant presence upstream
+        # (see class docstring); no further presence discount is applied.
+        if "elecLoad" not in self.cfg:
+            raise ValueError("elecLoad (electricity load profile) must be provided in configuration")
+        phi_int = (np.asarray(self.profiles["bQ_ig"], dtype=float)
+                   + np.asarray(self.cfg["elecLoad"], dtype=float))
+        T_e_prof = self.profiles.get("T_e")
+        if isinstance(T_e_prof, dict):
+            T_e_list = np.array([T_e_prof[k] for k in self.timeIndex], dtype=float)
+        else:
+            T_e_list = np.asarray(self.cfg["weather"]["T"], dtype=float)
+        phi_sol = Q_win_profile + Q_opaque_profile
+        if not (len(phi_int) == len(T_e_list) == len(phi_sol) == n):
+            raise ValueError("Gain, weather and time-index lengths differ.")
 
-        # Build constraint rows for each timestep
-        for i, (t1, t2) in enumerate(self.timeIndex):
-            Q_sol_win = float(Q_win_profile[i])
-            Q_sol_opaque = float(Q_opaque_profile[i])
+        # ISO 13790 §C.2 gain distribution (Schütz et al. 2017 Eqs. 20-22)
+        Q_air_list = 0.5 * phi_int                          # convective -> air node
+        Q_surface_list = f_st * (0.5 * phi_int + phi_sol)   # radiative -> surface node
+        Q_mass_list = f_Am * (0.5 * phi_int + phi_sol)      # radiative -> mass node
 
-            # Internal gains: occupant metabolic/equipment heat plus
-            # electrical load, both already scaled by real-time occupant
-            # presence upstream (see class docstring). No further
-            # presence-based discount is applied here.
-            Q_ig = float(self.profiles["bQ_ig"].iloc[i])
-            if "elecLoad" not in self.cfg:
-                raise ValueError("elecLoad (electricity load profile) must be provided in configuration")
-            elecLoad = float(self.cfg["elecLoad"].iloc[i])
-            Q_ia = Q_ig + elecLoad
-
-            if isinstance(self.profiles.get("T_e"), dict):
-                T_e = self.profiles["T_e"][(t1, t2)]
-            else:
-                T_e = float(self.cfg["weather"]["T"].iloc[i])
-
-            # ISO 13790 §C.2 gain distribution (Schütz et al. 2017 Eqs. 20-22)
-            # φ_int = total internal gains;  φ_sol = total solar gains (window + opaque)
-            phi_int = Q_ia
-            phi_sol = Q_sol_win + Q_sol_opaque
-            phi_ia = 0.5 * phi_int                          # convective → air node
-            phi_st = f_st * (0.5 * phi_int + phi_sol)       # radiative → surface node
-            phi_m = f_Am * (0.5 * phi_int + phi_sol)        # radiative → mass node
-
-            Q_air = phi_ia
-            Q_surface = phi_st
-
-            # Store per-timestep values for milp_meta
-            Q_air_list[i] = Q_air
-            Q_surface_list[i] = Q_surface
-            Q_mass_list[i] = phi_m
-            T_e_list[i] = T_e
-
-            # 1) Air node balance (Schütz Eq. 22):
-            #   (H_is + H_ve) T_air - H_is T_sur - Q_HC = φ_ia + H_ve T_e
-            row = lil_matrix((1, self.n_vars))
-            row[0, idx_T_air(i)] = H_is + H_ve
-            row[0, idx_T_sur(i)] = -H_is
-            row[0, idx_Q_HC(i)] = -1
-            eq_rows.append(row)
-            eq_vals.append(Q_air + H_ve * T_e)
-
-            # 2) Surface node balance (Schütz Eq. 21):
-            #   (H_is + H_ms + H_win) T_sur - H_is T_air - H_ms T_m = φ_st + H_win T_e
-            row = lil_matrix((1, self.n_vars))
-            row[0, idx_T_sur(i)] = H_is + H_ms + H_windows
-            row[0, idx_T_air(i)] = -H_is
-            row[0, idx_T_m(i)] = -H_ms
-            eq_rows.append(row)
-            eq_vals.append(Q_surface + H_windows * T_e)
-
-            # 3) Mass node dynamics (ISO 13790 forward Euler, annual-periodic):
-            # C_m/step*(T_m(i+1) - T_m(i)) = φ_m + H_ms*(T_sur(i)-T_m(i)) + H_tr_em*(T_e(i)-T_m(i))
-            # Rearranged to A*x=b:
-            #   (C_m/step)*T_m(i+1) + (-C_m/step+H_ms+H_tr_em)*T_m(i) + (-H_ms)*T_sur(i) = H_tr_em*T_e + φ_m
-            # For i=n-1 the "next" T_m wraps to T_m(0) — this enforces annual periodicity without
-            # an explicit initial condition, letting the solver find the self-consistent periodic state.
-            if i < n - 1:
-                row = lil_matrix((1, self.n_vars))
-                row[0, idx_T_m(i+1)] = C_m / step
-                row[0, idx_T_m(i)] = -C_m / step + H_ms + H_tr_em
-                row[0, idx_T_sur(i)] = -H_ms
-                eq_rows.append(row)
-                eq_vals.append(H_tr_em * T_e + phi_m)
-            else:
-                # Wrap-around: same dynamics with T_m(n-1) → T_m(0)
-                row = lil_matrix((1, self.n_vars))
-                row[0, idx_T_m(0)] = C_m / step
-                row[0, idx_T_m(i)] = -C_m / step + H_ms + H_tr_em
-                row[0, idx_T_sur(i)] = -H_ms
-                eq_rows.append(row)
-                eq_vals.append(H_tr_em * T_e + phi_m)
-
-        # --- Assemble equality matrix  A_eq (3*n x 4*n) ---
-        A_eq = vstack(eq_rows) if eq_rows else None
-        b_eq = np.array(eq_vals) if eq_vals else None
+        # Equality system, three rows per timestep i (air 3i, surface 3i+1,
+        # mass 3i+2) over x = [T_air, T_m, T_sur, Q_HC]:
+        # 1) Air node (Schütz Eq. 22):
+        #    (H_is + H_ve) T_air - H_is T_sur - Q_HC = φ_ia + H_ve T_e
+        # 2) Surface node (Schütz Eq. 21):
+        #    (H_is + H_ms + H_win) T_sur - H_is T_air - H_ms T̄_m = φ_st + H_win T_e
+        # 3) Mass node, annual-periodic (index arithmetic mod n):
+        #    euler: T_m(i) is the state at the start of hour i and T̄_m = T_m(i);
+        #      C_m/Δt (T_m(i+1) - T_m(i)) = φ_m + H_ms (T_sur(i) - T_m(i)) + H_em (T_e(i) - T_m(i))
+        #    cn (ISO 13790 Eq. C.4): T_m(i) is the state at the end of hour i and
+        #      T̄_m = (T_m(i-1) + T_m(i)) / 2;
+        #      C_m/Δt (T_m(i) - T_m(i-1)) = φ_m + H_ms (T_sur(i) - T̄_m) + H_em (T_e(i) - T̄_m)
+        # The wrap-around closes the year into a cycle, so no initial mass
+        # temperature has to be assumed.
+        i = np.arange(n)
+        ra, rs, rm = 3 * i, 3 * i + 1, 3 * i + 2
+        col_air, col_m, col_sur, col_q = i, n + i, 2 * n + i, 3 * n + i
+        c_dt = C_m / step
+        ones = np.ones(n)
+        rows = [ra, ra, ra, rs, rs, rm]
+        cols = [col_air, col_sur, col_q, col_sur, col_air, col_sur]
+        vals = [(H_is + H_ve) * ones, -H_is * ones, -ones,
+                (H_is + H_ms + H_windows) * ones, -H_is * ones, -H_ms * ones]
+        if scheme == "cn":
+            col_m_prev = n + (i - 1) % n
+            half = 0.5 * (H_ms + H_tr_em)
+            rows += [rs, rs, rm, rm]
+            cols += [col_m, col_m_prev, col_m, col_m_prev]
+            vals += [-0.5 * H_ms * ones, -0.5 * H_ms * ones,
+                     (c_dt + half) * ones, (-c_dt + half) * ones]
+        else:
+            col_m_next = n + (i + 1) % n
+            rows += [rs, rm, rm]
+            cols += [col_m, col_m_next, col_m]
+            vals += [-H_ms * ones, c_dt * ones, (-c_dt + H_ms + H_tr_em) * ones]
+        A_eq = coo_matrix(
+            (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
+            shape=(3 * n, self.n_vars),
+        ).tocsr()
+        b_eq = np.empty(3 * n)
+        b_eq[ra] = Q_air_list + H_ve * T_e_list
+        b_eq[rs] = Q_surface_list + H_windows * T_e_list
+        b_eq[rm] = H_tr_em * T_e_list + Q_mass_list
 
         # milp_meta: parameter bundle forwarded to _build_and_solve_milp.
         # Previously swallowed any failure here into a made-up design=1000.0
@@ -1182,10 +1273,8 @@ class ModelBUEM:
             ) from exc
         # bT_comf_ub/lb may vary by timestep -- use the widest gap across the array.
         temp_range = max(0.1, float(np.max(np.abs(self.bT_comf_ub - self.bT_comf_lb))))
-        M_array = np.zeros(n)
-        for i in range(n):
-            peak_gain = abs(Q_air_list[i]) + abs(Q_surface_list[i])
-            M_array[i] = max(100.0, 2.0 * design, H_tot * temp_range + 2.0 * peak_gain)
+        peak_gain = np.abs(Q_air_list) + np.abs(Q_surface_list)
+        M_array = np.maximum(max(100.0, 2.0 * design), H_tot * temp_range + 2.0 * peak_gain)
 
         milp_meta = {
             "n": n,
@@ -1195,6 +1284,8 @@ class ModelBUEM:
             "H_ve": H_ve,
             "H_tot": H_tot,
             "H_tr_em": H_tr_em,
+            "H_op": H_op,
+            "scheme": scheme,
             "C_m": C_m,
             "step": step,
             "Q_air": Q_air_list,
@@ -1460,38 +1551,12 @@ class ModelBUEM:
 
         self._readResults()
 
-    def sim_model(self, use_milp: bool = False):
-        """
-        Run the ISO 13790 single-pass dead-band simulation.
+    def prepare(self):
+        """Validate the configuration and assemble the 5R1C network.
 
-        Builds the 5R1C equality system via :meth:`_addConstraints` and solves
-        a Linear Programme (LP) with an L1-norm objective::
-
-            min  Σ |Q_HC(i)|          (total HVAC energy)
-            s.t. A_eq · x = b_eq     (physics)
-                 T_lb ≤ T_air ≤ T_ub  (dead-band comfort)
-
-        The L1 norm is reformulated internally by cvxpy into a standard LP
-        (auxiliary variables t_i ≥ ±Q_HC_i).  This produces **sparse**
-        solutions: Q_HC = 0 whenever indoor temperature can remain within the
-        comfort band passively — matching real thermostat dead-band behaviour.
-
-        Solver priority: CLARABEL (interior-point) → OSQP (ADMM fallback).
-
-        After solving, near-zero Q_HC values (|Q_HC| < 1 W) are snapped to
-        exactly zero to eliminate solver numerical noise.
-
-        Parameters
-        ----------
-        use_milp : bool, optional
-            If *True*, delegates to :meth:`_build_and_solve_milp` instead of
-            the LP path.  Default *False*.
-
-        Side effects
-        ------------
-        Sets ``self.T_air``, ``self.T_m``, ``self.T_sur``, ``self.Q_HC``,
-        ``self.heating_load``, ``self.cooling_load``, and populates
-        ``self.detailedResults``.
+        Returns ``(A_eq, b_eq, meta)``: the annual-periodic equality system
+        over ``x = [T_air, T_m, T_sur, Q_HC]`` and the network parameters and
+        node gains (``meta``) that every solution method uses.
         """
         issues = validate_cfg(self.cfg)
         if issues:
@@ -1522,16 +1587,77 @@ class ModelBUEM:
         self.T_set = float(np.mean((self.bT_comf_lb + self.bT_comf_ub) / 2.0))
 
         # Build 5R1C physics constraint matrix A_eq (3*n x 4*n)
-        A_eq, b_eq, milp_meta = self._addConstraints()
+        return self._addConstraints()
+
+    def sim_model(self, use_milp: bool = False, method: str | None = None,
+                  initial: str | float = "periodic", warmup_hours: int = 0):
+        """
+        Run the ISO 13790 dead-band simulation.
+
+        ``method`` (default ``cfg['solve_method']``, else ``"iso"``):
+
+        - ``"iso"``: the direct hour-by-hour procedure of ISO 13790
+          Annex C.4 (:mod:`buem.thermal.iso_hourly`), no optimisation.
+          Window ventilation (``n_air_window_max > 0``) is formulated in the
+          LP only, so such a run is solved with ``"lp"``.
+        - ``"lp"``: the whole year as one linear programme (below).
+          ``initial``/``warmup_hours`` select how the start-of-year mass
+          temperature is obtained (default: repeated simulation of the year
+          until it is periodic, the same state the LP's wrap-around imposes).
+        - ``"milp"``: experimental, equivalent to ``use_milp=True``.
+
+        Builds the 5R1C equality system via :meth:`_addConstraints` and solves
+        a Linear Programme (LP) with an L1-norm objective::
+
+            min  Σ |Q_HC(i)|          (total HVAC energy)
+            s.t. A_eq · x = b_eq     (physics)
+                 T_lb ≤ T_air ≤ T_ub  (dead-band comfort)
+
+        The L1 norm is reformulated internally by cvxpy into a standard LP
+        (auxiliary variables t_i ≥ ±Q_HC_i).  This produces **sparse**
+        solutions: Q_HC = 0 whenever indoor temperature can remain within the
+        comfort band passively — matching real thermostat dead-band behaviour.
+
+        Solver priority: CLARABEL (interior-point) → OSQP (ADMM fallback).
+
+        After solving, near-zero Q_HC values (|Q_HC| < 1 W) are snapped to
+        exactly zero to eliminate solver numerical noise.
+
+        Parameters
+        ----------
+        use_milp : bool, optional
+            If *True*, delegates to :meth:`_build_and_solve_milp` instead of
+            the LP path.  Default *False*.
+
+        Side effects
+        ------------
+        Sets ``self.T_air``, ``self.T_m``, ``self.T_sur``, ``self.Q_HC``,
+        ``self.heating_load``, ``self.cooling_load``, and populates
+        ``self.detailedResults``.
+        """
+        A_eq, b_eq, milp_meta = self.prepare()
 
         H_window = float(getattr(self, "bH_window_max", 0.0))
+        method = str(method or self.cfg.get("solve_method", "iso")).lower()
         if use_milp:
-            if H_window > 0:
-                raise ValueError(
-                    "n_air_window_max (window ventilation) is only implemented "
-                    "in the LP path; run without use_milp or set it to 0."
-                )
+            method = "milp"
+        if method not in ("lp", "iso", "milp"):
+            raise ValueError(f"method must be 'lp', 'iso' or 'milp', got {method!r}")
+        if method == "iso" and H_window > 0:
+            # Window opening is a choice per hour, formulated in the LP only.
+            logger.info("n_air_window_max > 0: window ventilation is solved with method='lp'.")
+            method = "lp"
+        if method == "milp" and H_window > 0:
+            raise ValueError(
+                "n_air_window_max (window ventilation) is only implemented "
+                "in the LP path; use method='lp' or set it to 0."
+            )
+        if method == "milp":
+            if milp_meta["scheme"] != "euler" or self._control_air_weight() != 1.0:
+                raise ValueError("The MILP path supports only mass_scheme='euler' and comfort_control='air'.")
             return self._build_and_solve_milp(milp_meta)
+        if method == "iso":
+            return self._solve_iso(milp_meta, initial=initial, warmup_hours=warmup_hours)
 
         n = len(self.timeIndex)
         T_e_arr = np.asarray(milp_meta["T_e"], dtype=float)
@@ -1554,6 +1680,9 @@ class ModelBUEM:
 
         self.T_air = x_val[0:n]
         self.T_m = x_val[n:2*n]
+        if milp_meta["scheme"] == "cn":
+            # T_m holds end-of-hour states; report the hourly mean node value.
+            self.T_m = 0.5 * (self.T_m + np.roll(self.T_m, 1))
         self.T_sur = x_val[2*n:3*n]
         self.Q_HC = x_val[3*n:4*n]
 
@@ -1576,6 +1705,39 @@ class ModelBUEM:
     # Window ventilation is offered in an hour only when the window-free
     # indoor temperature is at least this much above the outdoor air.
     WINDOW_MIN_DT_K = 1.0
+
+    def _solve_iso(self, meta: dict, *, initial: str | float = "periodic",
+                   warmup_hours: int = 0) -> None:
+        """Solve with the direct ISO 13790 Annex C.4 procedure.
+
+        Uses the conductances and node gains assembled by
+        :meth:`_addConstraints_sequential` (passed in ``meta``), so both
+        solution methods share one network.
+        """
+        from buem.thermal.iso_hourly import Network5R1C, solve_hourly
+
+        if self.bT_comf_lb is None or self.bT_comf_ub is None:
+            raise RuntimeError("Comfort bounds must be set before solving.")
+        net = Network5R1C(
+            H_ve=meta["H_ve"], H_is=meta["H_is"], H_w=meta["H_windows"],
+            H_ms=meta["H_ms"], H_em=meta["H_tr_em"], C_m=meta["C_m"], dt=meta["step"],
+        )
+        res = solve_hourly(
+            net, meta["Q_air"], meta["Q_surface"], meta["Q_mass"], meta["T_e"],
+            self.bT_comf_lb, self.bT_comf_ub,
+            scheme=meta["scheme"],
+            w_air=self._control_air_weight(),
+            initial=initial,
+            warmup_hours=warmup_hours,
+        )
+        self.iso_passes = res.passes
+        self.T_air, self.T_sur, self.T_m = res.T_air, res.T_s, res.T_m
+        self.Q_HC = res.Q_HC.copy()
+        self.Q_HC[np.abs(self.Q_HC) < 1e-3] = 0.0
+        self.heating_load = np.maximum(0.0, self.Q_HC)
+        self.cooling_load = np.minimum(0.0, self.Q_HC)
+        self.window_vent_load = np.zeros(len(self.Q_HC))
+        self._readResults()
 
     def _solve_lp(self, A_eq, b_eq, n, T_e_arr, H_window=0.0, eligible=None):
         """Solve the ISO 13790 dead-band LP; returns ``(x, Q_window)``.
@@ -1609,10 +1771,12 @@ class ModelBUEM:
             mask = np.asarray(eligible, dtype=float)
             extra.append(q_window <= cp.multiply(mask * H_window, x[0:n] - T_e_arr))
             objective = objective + 1e-3 * cp.sum(q_window)
+        w_air = self._control_air_weight()
+        T_ctrl = x[0:n] if w_air == 1.0 else w_air * x[0:n] + (1.0 - w_air) * x[2*n:3*n]
         constraints = [
             physics,
-            x[0:n] >= self.bT_comf_lb,
-            x[0:n] <= self.bT_comf_ub,
+            T_ctrl >= self.bT_comf_lb,
+            T_ctrl <= self.bT_comf_ub,
             *extra,
         ]
         prob = cp.Problem(cp.Minimize(objective), constraints)

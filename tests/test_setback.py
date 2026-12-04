@@ -99,13 +99,13 @@ def test_named_profile_produces_an_hourly_schedule():
     assert cfg["comfortT_lb"].iloc[1] == pytest.approx(15.0)
 
 
-def test_conflicting_explicit_schedule_raises():
-    """A caller-supplied hourly setpoint is a deliberate input; a profile
-    must not silently discard it."""
+def test_explicit_hourly_schedule_takes_precedence():
+    """A caller-supplied hourly setpoint is a deliberate input; the profile
+    (on by default) leaves it unchanged."""
     index = pd.date_range("2018-01-01", periods=2, freq="h")
-    cfg = _cfg(setback_profile="deep", comfortT_lb=pd.Series([19.0, 19.0], index=index))
-    with pytest.raises(ValueError, match="already an hourly schedule"):
-        apply_setback(cfg)
+    schedule = pd.Series([19.0, 17.0], index=index)
+    cfg = _cfg(setback_profile="deep", comfortT_lb=schedule)
+    assert apply_setback(cfg)["comfortT_lb"] is schedule
 
 
 def test_missing_presence_signals_warns_and_leaves_setpoint_alone(caplog):

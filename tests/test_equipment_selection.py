@@ -152,14 +152,14 @@ def test_equipment_selection_ignored_for_service_building(caplog):
 
 def test_equipment_registry_matches_occupancy():
     """Drift guard: HOUSEHOLD_EQUIPMENT_TYPES and the v4 schema's
-    building.equipment property list are both hand-copied from occupancy's
-    households/data/equipment.json -- occupancy has no top-level export for
-    this registry yet (see .claude/occupancy_module_activities.md item 1).
-    Fails loudly the moment any of the three fall out of sync, mirroring
+    building.equipment property list mirror occupancy's public
+    ``EQUIPMENT_TYPES`` registry (buem's registry module stays free of
+    occupancy imports, so it keeps its own copy). Fails loudly the moment
+    any of the three fall out of sync, mirroring
     test_building_types.py::test_v4_building_type_enum_matches_occupancy."""
-    from occupancy.households.electricity import default_equipment_table
+    from occupancy import EQUIPMENT_TYPES
 
-    real_ids = set(default_equipment_table().keys())
+    real_ids = set(EQUIPMENT_TYPES)
     assert HOUSEHOLD_EQUIPMENT_TYPES == real_ids, (
         "buem.config.cfg_attribute.HOUSEHOLD_EQUIPMENT_TYPES has drifted "
         "from occupancy's real equipment registry -- update it to match."

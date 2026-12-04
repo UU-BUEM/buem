@@ -238,6 +238,8 @@ def _process_one_building_hourly(
         attrs["weather"] = _batch_mod._WORKER_WEATHER
         attrs["use_provided_weather"] = True
         attrs["residential_units"] = units
+        # Not part of the v3 request contract: set on the validated attributes.
+        attrs["eta_ve_rec"] = building.thermal.eta_ve_rec
         attrs["region_code"] = _batch_mod._WORKER_REGION_CODE
         attrs.update(ev_attrs or {})
         attrs.update(_installation_attrs(source_row))

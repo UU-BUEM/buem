@@ -113,6 +113,7 @@ class ThermalProperties:
     phi_int: float | None = None
     q_w_nd: float | None = None
     F_red_htr: float = 1.0
+    eta_ve_rec: float = 0.0
 
 
 @dataclass

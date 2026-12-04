@@ -132,9 +132,10 @@ def test_map_buildings_label_selects_refurbishment_variant():
 
 
 def test_apply_refurbishment_measures_add_and_replace():
-    """``Add`` measures compound resistances in series; ``Replace``-type
-    measures treat the measure's R as the new construction's total R;
-    zero/absent measures leave U unchanged."""
+    """``Add`` measures compound resistances in series; a replaced window
+    takes the measure's R as its total resistance, a replaced opaque layer
+    as its construction resistance plus the EN ISO 6946 surface
+    resistances; zero/absent measures leave U unchanged."""
     from buem.buildings.mapping.tabula_helpers import apply_refurbishment_measures
 
     row = pd.Series({
@@ -148,7 +149,7 @@ def test_apply_refurbishment_measures_add_and_replace():
     })
     assert adjusted["Wall"] == pytest.approx(1.0 / (1.0 / 2.0 + 3.5))   # 0.25
     assert adjusted["Window"] == pytest.approx(1.0 / 0.5556)            # ~1.8
-    assert adjusted["Roof"] == pytest.approx(1.0 / 3.5)                 # ~0.29
+    assert adjusted["Roof"] == pytest.approx(1.0 / (0.10 + 3.5 + 0.04))  # ~0.27
     assert adjusted["Floor"] == pytest.approx(2.9)                      # untouched
 
 

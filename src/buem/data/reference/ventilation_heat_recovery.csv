@@ -1,0 +1,14 @@
+# Heat-recovery efficiency of the ventilation system by TABULA refurbishment
+# variant (Number_BuildingVariant: 1 as built, 2 standard, 3 advanced/nZEB).
+#
+# Used as eta_ve_rec in H_ve = rho*c * V * (n_air_infiltration + n_air_use * (1 - eta_ve_rec)),
+# the TABULA / EN ISO 13790 form: recovery acts on the use-related (mechanical)
+# air change only, not on infiltration.
+#
+# Variants without a row get 0 (no heat recovery). The bundled Dutch TABULA
+# data carry no ventilation-system columns, so the value below is an
+# assumption: the advanced (nZEB) package is taken to include balanced
+# ventilation with a counterflow heat exchanger, whose rated efficiencies
+# typically lie between 0.75 and 0.90. Hand-editing is supported.
+country,refurbishment_variant,eta_ve_rec,description
+NL,3,0.80,"Balanced ventilation with heat recovery assumed for the advanced (nZEB) refurbishment package"

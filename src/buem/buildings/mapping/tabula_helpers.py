@@ -35,6 +35,13 @@ logger = logging.getLogger(__name__)
 # building. Process-local; workers each report their own.
 _WARNED_DEFAULTS: set[tuple[str, str]] = set()
 
+#: Interior plus exterior surface resistance R_si + R_se [m²K/W] per opaque
+#: component (EN ISO 6946, Table 7): horizontal heat flow 0.13 + 0.04 for
+#: walls, upward 0.10 + 0.04 for roofs and downward 0.17 + 0.04 for floors,
+#: as NTA 8800 Rc calculations use for floors above a crawl space (the
+#: crawl space itself enters through the floor's b_tr).
+OPAQUE_SURFACE_RESISTANCE: dict[str, float] = {"Wall": 0.17, "Roof": 0.14, "Floor": 0.21}
+
 
 @overload
 def safe_series_float(
@@ -240,8 +247,12 @@ def apply_refurbishment_measures(
     - ``Add`` (insulation added to the existing construction):
       ``U_new = 1 / (1/U_old + R_measure)`` (thermal resistances in series).
     - ``Replace`` / ``ReplaceInsulation`` (component or its insulation layer
-      replaced outright, e.g. new glazing): ``U_new = 1 / R_measure``,
-      treating the measure's R as the new construction's total resistance.
+      replaced outright, e.g. new glazing): for windows and doors
+      ``U_new = 1 / R_measure`` (the measure states the element's total
+      resistance); for walls, roofs and floors the measure's R is a
+      construction resistance, so the EN ISO 6946 surface resistances of
+      :data:`OPAQUE_SURFACE_RESISTANCE` are added:
+      ``U_new = 1 / (R_si + R_measure + R_se)``.
     - Measure code ``0``/absent or ``R_measure <= 0``: unchanged (the
       as-built variant rows carry all-zero measure columns, making this
       function a no-op for them).
@@ -291,7 +302,7 @@ def apply_refurbishment_measures(
         elif measure_type == "Add":
             adjusted[component] = 1.0 / (1.0 / u_old + r_measure)
         else:  # Replace / ReplaceInsulation
-            adjusted[component] = 1.0 / r_measure
+            adjusted[component] = 1.0 / (r_measure + OPAQUE_SURFACE_RESISTANCE.get(component, 0.0))
     return adjusted
 
 

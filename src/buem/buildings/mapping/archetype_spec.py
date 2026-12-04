@@ -16,8 +16,10 @@ buildings, a reference table for service buildings.
 """
 from __future__ import annotations
 
+import functools
 import logging
 from dataclasses import dataclass
+from importlib.resources import files
 
 import pandas as pd
 
@@ -33,6 +35,38 @@ logger = logging.getLogger(__name__)
 # (column, repr(default)) pairs already reported, so a batch run logs each
 # distinct substitution once rather than once per building.
 _WARNED_SERVICE_DEFAULTS: set[tuple[str, str]] = set()
+
+#: TABULA states the internal heat capacity ``c_m`` per m² of reference
+#: area in Wh/(m²K) (e.g. 45 for a medium construction); the thermal model
+#: takes kJ/(m²K) (ISO 13790 Table 12: 165 for "medium").
+WH_TO_KJ = 3.6
+#: ISO 13790 Table 12, medium class [kJ/(m²K)], used when TABULA gives none.
+DEFAULT_C_M_KJ = 165.0
+
+
+@functools.lru_cache(maxsize=1)
+def _heat_recovery_table() -> dict[tuple[str, int], float]:
+    """``(country, refurbishment variant) -> eta_ve_rec`` from the bundled table."""
+    path = files("buem").joinpath("data/reference/ventilation_heat_recovery.csv")
+    with path.open(encoding="utf-8") as handle:
+        table = pd.read_csv(handle, comment="#")
+    return {(str(r.country), int(r.refurbishment_variant)): float(r.eta_ve_rec)
+            for r in table.itertuples()}
+
+
+def tabula_heat_recovery(tabula_row: pd.Series) -> float:
+    """Ventilation heat-recovery efficiency for a TABULA variant row (0 if none listed)."""
+    country = str(tabula_row.get("Code_Country", "") or "")
+    variant = safe_series_float(tabula_row, "Number_BuildingVariant", None, warn=False)
+    if variant is None:
+        return 0.0
+    return _heat_recovery_table().get((country, int(variant)), 0.0)
+
+
+def _tabula_c_m_kj(tabula_row: pd.Series) -> float:
+    """TABULA ``c_m`` [Wh/(m²K)] converted to kJ/(m²K)."""
+    c_m_wh = safe_series_float(tabula_row, "c_m", None, warn=False)
+    return DEFAULT_C_M_KJ if c_m_wh is None else c_m_wh * WH_TO_KJ
 
 
 @dataclass
@@ -80,6 +114,10 @@ class ArchetypeSpec:
     # wall. None (service buildings, or no TABULA areas) falls back to
     # building_registry.DEFAULT_WINDOW_TO_WALL_RATIO.
     window_to_wall_ratio: float | None = None
+
+    # Ventilation heat-recovery efficiency (0 = none); see
+    # data/reference/ventilation_heat_recovery.csv.
+    eta_ve_rec: float = 0.0
 
 
 def tabula_window_to_wall_ratio(tabula_row: pd.Series) -> float | None:
@@ -161,6 +199,7 @@ def spec_from_tabula(
 
     return ArchetypeSpec(
         window_to_wall_ratio=tabula_window_to_wall_ratio(tabula_row),
+        eta_ve_rec=tabula_heat_recovery(tabula_row),
         wall_U=adjusted["Wall"], wall_b=wall_b,
         roof_U=adjusted["Roof"], roof_b=roof_b,
         floor_U=adjusted["Floor"], floor_b=floor_b,
@@ -171,7 +210,7 @@ def spec_from_tabula(
         horizontal_window_area=safe_series_float(tabula_row, "A_Window_Horizontal", 0.0),
         n_air_infiltration=safe_series_float(tabula_row, "n_air_infiltration", 0.5),
         n_air_use=safe_series_float(tabula_row, "n_air_use", 0.5),
-        c_m=safe_series_float(tabula_row, "c_m", 165.0, warn=False),
+        c_m=_tabula_c_m_kj(tabula_row),
         h_room=safe_series_float(tabula_row, "h_room", 2.5, warn=False),
         F_sh_hor=safe_series_float(tabula_row, "F_sh_hor", 0.8, warn=False),
         F_sh_vert=safe_series_float(tabula_row, "F_sh_vert", 0.75, warn=False),

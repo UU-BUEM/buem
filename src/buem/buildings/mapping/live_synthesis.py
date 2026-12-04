@@ -147,6 +147,12 @@ def synthesize_missing_openings(
         _COMPONENT_KEY_BY_TYPE[t] for t in _OPENING_TYPES
         if _is_empty_component(components, _COMPONENT_KEY_BY_TYPE[t])
     ]
+    if window_to_wall_ratio is not None and "Windows" not in missing:
+        logger.warning(
+            "window_to_wall_ratio=%s was supplied but has no effect: the request "
+            "already carries Windows geometry, which takes precedence.",
+            window_to_wall_ratio,
+        )
     if not missing:
         return components
 

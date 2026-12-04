@@ -283,10 +283,18 @@ def test_summarize_weather_ghi_pairwise_diff_no_nan_across_index_offsets():
 @requires_bundled_workbook
 def test_provider_comparison_end_to_end_building_52203_merra2():
     """Regression guard on the end-to-end figure for building 52203 with
-    the merra-2 provider: 42,411.9 kWh.
+    the merra-2 provider: 64,792.0 kWh.
 
     This value tracks buem's modeling assumptions and moves when they
-    change deliberately. Most recently, two occupancy-related changes in
+    change deliberately. Most recently (+34.8%, from 48,081.0 kWh), the
+    default comfort conditions moved to EN 16798-1 category II (20/26 degC
+    operative temperature with the night_and_away setback, previously
+    18-21 degC air temperature). Before that (+5.0%, from 45,787.7 kWh),
+    ISO 13790 §11.3.5 thermal radiation to the sky on walls and roofs. Before
+    that (+8.0%, from 42,411.9 kWh), the ISO 13790 conformance changes: TABULA c_m converted from Wh/(m²K),
+    per-element b_tr honoured under a component-level U, no TABULA
+    intermittency factor in the hourly solve, the ISO mass-to-exterior
+    conductance split and Crank-Nicolson mass integration. Before that, two occupancy-related changes in
     opposite directions: occupancy v6.0.0 made household appliance use
     scale with occupant count, raising a multi-occupant dwelling's
     internal gain and lowering heating about 1%; then num_persons stopped
@@ -318,7 +326,7 @@ def test_provider_comparison_end_to_end_building_52203_merra2():
 
     assert set(results) == {"merra-2"}
     r = results["merra-2"]
-    assert float(r.heating_kW.sum()) == pytest.approx(42411.9, rel=0.01)
+    assert float(r.heating_kW.sum()) == pytest.approx(64792.0, rel=0.01)
     assert len(r.heating_kW) == 8760
 
 
@@ -346,7 +354,7 @@ def test_batch_run_building_52203_merra2_writes_ok_row(tmp_path):
     # Same regression guard as
     # test_provider_comparison_end_to_end_building_52203_merra2 -- see
     # its docstring for when this value legitimately changes.
-    assert row["heating_kWh"] == pytest.approx(42411.9, rel=0.01)
+    assert row["heating_kWh"] == pytest.approx(64792.0, rel=0.01)
 
 
 @requires_bundled_workbook

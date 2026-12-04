@@ -601,7 +601,7 @@ def run_validation(
     # whichever reference data each happened to pick up.
     def _optional_table(filename: str) -> pd.DataFrame | None:
         path = Path(data_dir) / filename
-        return pd.read_csv(path) if path.exists() else None
+        return pd.read_csv(path, comment="#") if path.exists() else None
 
     mapper = LOD2Mapper(
         source, country="NL",
@@ -691,6 +691,8 @@ def _simulate_energy_kwh(
         attrs["weather"] = weather_df
         attrs["use_provided_weather"] = True
         attrs["residential_units"] = residential_units
+        # Not part of the v3 request contract: set on the validated attributes.
+        attrs["eta_ve_rec"] = building.thermal.eta_ve_rec
         # Lets AttributeBuilder pick this municipality's own occupants-per-
         # dwelling figures over the national ones, which differ materially
         # for apartments. Same CBS RegioS code the comparison itself uses,

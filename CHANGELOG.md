@@ -7,6 +7,125 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.7.0] - 2026-12-04
+
+Model results change, by design: see "Changed" (new comfort defaults) and
+"Fixed". All 1,335 residential Loenen buildings, MERRA-2 2018
+(`scripts/iso_conformance_study.py population`, outputs in
+`validation/NL/tabula/iso_conformance/population_loenen_summary.csv`),
+each step cumulative:
+
+| Step | Heating GWh | Cooling GWh | buem/TABULA | buem/CBS |
+|---|---|---|---|---|
+| v6.6.1 (18-21 °C, air) | 40.8 | 10.0 | 0.73 | 2.42 |
+| ISO/TABULA fixes | 42.5 | 7.6 | 0.76 | 2.54 |
+| sky radiation | 44.4 | 7.1 | 0.79 | 2.65 |
+| surface resistances | 36.6 | 6.8 | 0.85 | 2.18 |
+| heat recovery (nZEB variant) | 36.5 | 6.8 | 0.85 | 2.17 |
+| 20-26 °C, air | 44.1 | 2.1 | 1.03 | 2.63 |
+| 20-26 °C, operative | 52.3 | 2.4 | 1.22 | 3.13 |
+| night and away setback (new default) | 45.5 | 2.3 | 1.06 | 2.73 |
+| heating limit 15 °C (option) | 44.2 | 2.3 | 1.03 | 2.65 |
+
+### Fixed
+
+- **TABULA `c_m` unit.** TABULA gives the internal heat capacity in
+  Wh/(m²K) (45 = medium construction); it was passed on as kJ/(m²K),
+  making the thermal mass 3.6x too small. With that capacity the explicit
+  mass update factor was negative (about -0.9) and the mass temperature
+  oscillated from hour to hour. Converted where the archetype is read
+  (`archetype_spec.py`).
+- **Element `b_transmission` under a component-level U.** A component with
+  one U-value applied the component's b-factor (default 1) to all its
+  elements, so the ground floor (`b_tr = 0.5`) lost heat as if it faced
+  outside air. Each element's own factor is now used (`_initEnvelop`).
+- **Intermittency factor in the hourly solve.** TABULA's `F_red_htr1`
+  (0.90/0.95; 0.80 for service buildings) scaled all transmission
+  conductances in the hourly model, on top of the hourly comfort bounds.
+  It is a seasonal-method correction (ISO 13790 §13.2.2) and is no longer
+  passed to the hourly solve (`lod2_mapper.py`).
+- **Mass-to-exterior conductance.** H_tr,em now follows ISO 13790 §12.2.2,
+  1/(1/H_tr,op - 1/H_tr,ms), instead of H_tr,op, which understated opaque
+  losses most for poorly insulated buildings. `h_tr_em_method="direct"`
+  restores the earlier value.
+- **Dutch opaque U-values lacked surface resistances.** The Dutch envelope
+  table (`data/reference/nl_envelope_reference.csv`) and the Loenen and
+  Heeten service-building tables gave wall, roof and floor U as 1/Rc. The
+  Dutch Rc is a construction resistance, so U = 1/(R_si + Rc + R_se)
+  (EN ISO 6946): +0.17 m²K/W for walls, +0.14 for roofs and +0.21 for
+  floors (as in NTA 8800 Rc calculations of floors above a crawl space; the
+  crawl space itself stays in the floor's b_tr = 0.5). An uninsulated
+  pre-1965 terraced-house wall (Rc 0.19) goes from U = 5.26 to 2.78
+  W/(m²K), its floor (Rc 0.15) from 6.67 to 2.78. The gitignored region
+  `tabula.csv` files carry the same convention; convert them with
+  `scripts/nl_tabula_surface_resistance.py` (safe to rerun). A replaced opaque layer in a refurbishment measure
+  (`ReplaceInsulation`) now adds the same surface resistances
+  (`tabula_helpers.OPAQUE_SURFACE_RESISTANCE`).
+- **Thermal radiation to the sky** (ISO 13790 §11.3.5) was applied to
+  windows only, with a form factor of 1. It now applies to every exterior
+  window, wall, door and roof, with F_r = 0.5 for vertical and 1 for
+  horizontal surfaces. `sky_radiation="windows_only"` restores the earlier
+  formulation.
+
+### Added
+
+- **Direct ISO 13790 Annex C.4 solve** (`sim_model(method="iso")`,
+  `cfg["solve_method"]`; `buem.thermal.iso_hourly`): hour by hour, no
+  optimisation. Returns the same loads as the LP (max. relative difference
+  1e-8 over 52 buildings x 16 set-point cases, setback schedules included)
+  in about a third of the time. The start-of-year mass temperature comes
+  from repeating the year until it is periodic (two passes), as EN ISO
+  13790 prescribes, or from a fixed value plus a warm-up period.
+- **Crank-Nicolson mass-node integration** (`mass_scheme`, default `"cn"`,
+  ISO 13790 Eq. C.4), in both the LP and the direct solve. Against a
+  one-minute reference, annual heating error <= 0.06% (forward Euler:
+  <= 0.5%, peak <= 1.3%).
+- **Operative-temperature control** (`comfort_control="operative"`,
+  0.3 air + 0.7 surface, ISO 13790 Eq. C.11). Default stays `"air"`.
+- **Ventilation heat recovery** (`eta_ve_rec`): H_ve = rho*c*V*(n_inf +
+  n_use*(1 - eta_ve_rec)), as TABULA. Set per TABULA refurbishment
+  variant from `data/reference/ventilation_heat_recovery.csv`; NL advanced
+  (nZEB) variant 0.80 (assumption: balanced ventilation with heat
+  recovery). 83 of 1,335 Loenen buildings.
+- `window_to_wall_ratio` now logs a warning when explicit window geometry
+  makes it ineffective (#17).
+- **Heating limit** (`heating_limit_T`, default off): on days whose mean
+  outdoor temperature exceeds the limit, the lower comfort bound drops to
+  a 5 °C frost-protection floor, so no heating is delivered. Composes with
+  `setback_profile`; no extra solve time.
+- `scripts/iso_conformance_study.py population` and
+  `scripts/summarize_population_study.py`: every change above applied
+  cumulatively to a whole region, each step compared with the TABULA
+  seasonal method and with CBS measured heat by building type and era.
+- `buem.analysis.tabula_method`: TABULA's seasonal heating-need balance
+  (gain utilisation from gamma and tau, window solar gains) on a buem
+  configuration, with TABULA's reference climate or one derived from the
+  hourly weather.
+
+### Changed
+
+- **Default solver is the direct ISO 13790 Annex C.4 solve**
+  (`solve_method="iso"`). The LP (`"lp"`) stays available for
+  verification; a run with window ventilation (`n_air_window_max > 0`)
+  uses the LP automatically, since window opening is formulated there only.
+- **Default comfort conditions** follow EN 16798-1:2019 Table B.2,
+  category II residential: heating to 20 °C, cooling above 26 °C, both as
+  operative temperature (`comfort_control="operative"`), with the
+  `night_and_away` setback profile on by default (heating set-point
+  lowered by up to 4 K while occupants sleep or are away). Previously
+  18-21 °C air temperature, no setback. An explicitly supplied hourly
+  `comfortT_lb` now takes precedence over the setback profile instead of
+  raising.
+- Design heat load (`calcDesignHeatLoad`, used for `maxLoad`/MILP bounds
+  only) is `H_tot * (20 °C - design_T_min)` (EN 12831-1 form) instead of
+  `H_tot * (22.917 - design_T_min)`.
+- Plane-of-array irradiance is computed once per distinct surface
+  orientation; openings reuse their wall's series (identical results).
+- The LP equality system is assembled vectorised instead of row by row:
+  about 5 s -> 0.7 s per building-year.
+- Region reference tables (`service_building_reference.csv`,
+  `refurbishment_measure_reference.csv`) may carry `#` comment lines.
+
 ### Documentation
 
 - Loenen CBS validation rerun with buem 6.6.1 and occupancy 7.0.0

@@ -43,6 +43,32 @@ WH_TO_KJ = 3.6
 #: ISO 13790 Table 12, medium class [kJ/(m²K)], used when TABULA gives none.
 DEFAULT_C_M_KJ = 165.0
 
+#: Outdoor design temperature for the design heat load [°C] by country.
+#: TABULA carries none: its ``Theta_e`` is the mean outdoor temperature of
+#: the heating season, an input of the seasonal method. NL: -10 °C, the
+#: design outdoor temperature of the Dutch national annex to EN 12831-1
+#: (ISSO 51/53). Other countries fall back to DEFAULT_DESIGN_T_MIN.
+DESIGN_T_MIN_BY_COUNTRY: dict[str, float] = {"NL": -10.0}
+DEFAULT_DESIGN_T_MIN = -12.0
+
+
+def design_outdoor_temperature(country: str | None) -> float:
+    """Design outdoor temperature [°C] for ``country`` (ISO 3166 alpha-2)."""
+    return DESIGN_T_MIN_BY_COUNTRY.get(str(country or "").upper(), DEFAULT_DESIGN_T_MIN)
+
+
+def tabula_thermal_bridging(tabula_row: pd.Series) -> float:
+    """TABULA thermal-bridge surcharge [W/(m²K)] for a variant row: the
+    ``Original`` value for the as-built variant (1), ``Refurbished`` for the
+    refurbishment variants. 0 when the row gives none."""
+    variant = safe_series_float(tabula_row, "Number_BuildingVariant", 1.0, warn=False) or 1.0
+    column = (
+        "delta_U_ThermalBridging_Original" if int(variant) <= 1
+        else "delta_U_ThermalBridging_Refurbished"
+    )
+    value = safe_series_float(tabula_row, column, 0.0, warn=False)
+    return max(0.0, value or 0.0)
+
 
 @functools.lru_cache(maxsize=1)
 def _heat_recovery_table() -> dict[tuple[str, int], float]:
@@ -118,6 +144,9 @@ class ArchetypeSpec:
     # Ventilation heat-recovery efficiency (0 = none); see
     # data/reference/ventilation_heat_recovery.csv.
     eta_ve_rec: float = 0.0
+
+    # Thermal-bridge surcharge on every envelope U-value [W/(m²K)].
+    delta_U_tb: float = 0.0
 
 
 def tabula_window_to_wall_ratio(tabula_row: pd.Series) -> float | None:
@@ -200,6 +229,7 @@ def spec_from_tabula(
     return ArchetypeSpec(
         window_to_wall_ratio=tabula_window_to_wall_ratio(tabula_row),
         eta_ve_rec=tabula_heat_recovery(tabula_row),
+        delta_U_tb=tabula_thermal_bridging(tabula_row),
         wall_U=adjusted["Wall"], wall_b=wall_b,
         roof_U=adjusted["Roof"], roof_b=roof_b,
         floor_U=adjusted["Floor"], floor_b=floor_b,
@@ -218,7 +248,7 @@ def spec_from_tabula(
         F_w=safe_series_float(tabula_row, "F_w", 1.0, warn=False),
         phi_int=safe_series_float(tabula_row, "phi_int", None),
         q_w_nd=safe_series_float(tabula_row, "q_w_nd", None),
-        design_T_min=safe_series_float(tabula_row, "Theta_e", -12.0),
+        design_T_min=design_outdoor_temperature(tabula_row.get("Code_Country")),
         F_red_htr=safe_series_float(tabula_row, "F_red_htr1", 1.0),
         building_type=str(tabula_row.get("Code_BuildingSizeClass", "SFH")),
         construction_period=str(tabula_row.get("Code_ConstructionYearClass", "")),
@@ -263,12 +293,23 @@ def spec_from_service_reference(reference_row: pd.Series) -> ArchetypeSpec:
                 )
         return default
 
+    # U_Window may name a glazing class (whole-window U_w and its g-value),
+    # as in the residential envelope reference; an explicit g_gl_Window
+    # still wins over the class's g-value.
+    glazing = resolve_glazing(reference_row.get("U_Window"))
+    if glazing is not None:
+        window_U = glazing.u_value
+        window_g = _f("g_gl_Window", glazing.g_value, warn=False)
+    else:
+        window_U = _f("U_Window", 2.9)
+        window_g = _f("g_gl_Window", 0.6)
+
     return ArchetypeSpec(
         wall_U=_f("U_Wall", 1.0), wall_b=1.0,
         roof_U=_f("U_Roof", 1.0), roof_b=1.0,
         floor_U=_f("U_Floor", 1.0), floor_b=0.5,
-        window_U=_f("U_Window", 2.9),
-        window_g_gl=_f("g_gl_Window", 0.6),
+        window_U=window_U,
+        window_g_gl=window_g,
         door_U=_f("U_Door", 3.0),
         door_ratio=_f("door_to_wall_ratio", 0.02, warn=False),
         horizontal_window_area=0.0,
@@ -285,7 +326,7 @@ def spec_from_service_reference(reference_row: pd.Series) -> ArchetypeSpec:
         # figure, so phi_int is deliberately absent here.
         phi_int=None,
         q_w_nd=None,
-        design_T_min=_f("design_T_min", -12.0),
+        design_T_min=_f("design_T_min", DEFAULT_DESIGN_T_MIN),
         F_red_htr=_f("F_red_htr", 1.0),
         building_type=str(reference_row.get("service_building_type", "")),
         construction_period=str(reference_row.get("construction_year_class", "")),

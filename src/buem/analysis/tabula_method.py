@@ -15,7 +15,7 @@ Energy and Buildings 132, 4-12; method after EN ISO 13790 seasonal balance):
     Q_{h,nd} &= Q_{ht} - \\eta\\,(Q_{sol} + Q_{int})
 
 with :math:`H_{tr} = \\sum b_{tr} U A` (+ thermal-bridge surcharge
-:math:`\\Delta U_{tb} A_{env}`), :math:`H_{ve} = 0.34\\,(n_{use}+n_{inf})\\,h_{room}A_{ref}`,
+:math:`\\Delta U_{tb} \\sum b_{tr} A`),:math:`H_{ve} = 0.34\\,(n_{use}+n_{inf})\\,h_{room}A_{ref}`,
 :math:`c_m` in Wh/(m²K) and :math:`\\tau` in hours.
 
 The method is evaluated on the *same* building configuration buem simulates
@@ -204,7 +204,7 @@ def seasonal_heating_need(
     phi_int_w_m2: float,
     c_m_wh_m2k: float,
     f_red: float = 1.0,
-    delta_u_tb: float = 0.0,
+    delta_u_tb: float | None = None,
 ) -> SeasonalResult:
     """Seasonal heating need of the building described by ``cfg``.
 
@@ -226,20 +226,22 @@ def seasonal_heating_need(
         Temperature-reduction factor for intermittent heating
         (TABULA ``F_red_htr1``); 1.0 for none.
     delta_u_tb
-        Thermal-bridge surcharge [W/(m²K)] applied to the envelope area
-        with non-zero ``b_transmission``.
+        Thermal-bridge surcharge [W/(m²K)] on every envelope element,
+        weighted by its ``b_transmission`` as in buem's hourly model;
+        ``None`` takes ``cfg['delta_U_tb']`` (0 if absent).
     """
     a_ref = float(cfg["A_ref"])
     h_tr = transmission_conductance(cfg)
+    if delta_u_tb is None:
+        delta_u_tb = float(cfg.get("delta_U_tb", 0.0) or 0.0)
     if delta_u_tb:
-        env = 0.0
+        b_area = 0.0
         for name, comp in cfg["components"].items():
             if name.lower() == "ventilation":
                 continue
             for e in comp.get("elements", []):
-                if float(e.get("b_transmission", comp.get("b_transmission", 1.0))) > 0:
-                    env += float(e["area"])
-        h_tr += delta_u_tb * env
+                b_area += float(e["area"]) * float(e.get("b_transmission", comp.get("b_transmission", 1.0)))
+        h_tr += delta_u_tb * b_area
     eta_rec = float(cfg.get("eta_ve_rec", 0.0) or 0.0)
     n_air = float(cfg["n_air_use"]) * (1.0 - eta_rec) + float(cfg["n_air_infiltration"])
     h_ve = TABULA_RHO_C_AIR * n_air * float(cfg["h_room"]) * a_ref

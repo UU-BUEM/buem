@@ -780,8 +780,9 @@ Defaults, and why they are what they are:
        inside one reanalysis grid cell.
 
    * - Comfort dead-band
-     - 18–21 °C
-     - ``building_registry.DEFAULT_COMFORT_T_LB``/``_UB``.
+     - 20–26 °C operative, ``night_and_away`` setback
+     - EN 16798-1 Table B.2 category II;
+       ``building_registry.DEFAULT_COMFORT_T_LB``/``_UB``.
 
    * - Window-to-wall ratio
      - per archetype (TABULA NL: ~0.17–0.23 detached, 0.30–0.39 terraced,

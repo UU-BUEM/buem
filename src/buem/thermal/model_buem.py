@@ -332,6 +332,20 @@ class ModelBUEM:
                 if len(elements) > 3:
                     logger.debug("  ... and %d more", len(elements) - 3)
 
+        # Thermal bridges as a surcharge on every envelope element's U-value
+        # (TABULA, EN ISO 13789): H_tb = dU_tb * sum(b_tr * A). Kept as its own
+        # conductance; it belongs to the opaque part of the network.
+        delta_u_tb = float(self.cfg.get("delta_U_tb", 0.0) or 0.0)
+        if delta_u_tb < 0:
+            raise ValueError(f"delta_U_tb cannot be negative, got {delta_u_tb}")
+        if delta_u_tb > 0:
+            b_area = 0.0
+            for comp_name, elems in self.component_elements.items():
+                comp_b = comps[comp_name].get("b_transmission", 1.0) if comp_name in comps else 1.0
+                for e in elems:
+                    b_area += float(e["area"]) * float(e.get("b_transmission", comp_b))
+            self.bH["ThermalBridges"] = {"Original": delta_u_tb * b_area / 1000.0}
+
         # ventilation aggregated conductance (kW/K) - NO DEFAULTS, strict validation
         if "A_ref" not in self.cfg:
             raise ValueError("A_ref (reference floor area) missing from configuration")
@@ -1125,6 +1139,7 @@ class ModelBUEM:
             if "Doors" in self.bH and "Original" in self.bH["Doors"]
             else 0.0
         )
+        H_tb = self.bH.get("ThermalBridges", {}).get("Original", 0.0)
 
         # ISO 13790 §13.2.2: intermittent heating reduction factor.
         # Reduces transmission conductances to account for night/absence setback
@@ -1138,10 +1153,11 @@ class ModelBUEM:
         H_floors *= F_red
         H_windows *= F_red
         H_doors *= F_red
+        H_tb *= F_red
 
         # Total transmission conductance and opaque-only mass-node conductance.
-        H_tot = H_ve + H_walls + H_roofs + H_floors + H_windows + H_doors
-        H_op = H_walls + H_roofs + H_floors + H_doors
+        H_tot = H_ve + H_walls + H_roofs + H_floors + H_windows + H_doors + H_tb
+        H_op = H_walls + H_roofs + H_floors + H_doors + H_tb
         H_tr_em = self._mass_exterior_conductance(H_op)
         logger.debug(
             "H_tot=%.4f kW/K, H_op=%.4f, H_tr_em=%.4f kW/K (mass node), H_ve=%.4f, H_windows=%.4f",
@@ -1271,10 +1287,16 @@ class ModelBUEM:
             raise ValueError(
                 f"Could not compute design heat load for MILP big-M bounds: {exc}"
             ) from exc
-        # bT_comf_ub/lb may vary by timestep -- use the widest gap across the array.
-        temp_range = max(0.1, float(np.max(np.abs(self.bT_comf_ub - self.bT_comf_lb))))
-        peak_gain = np.abs(Q_air_list) + np.abs(Q_surface_list)
-        M_array = np.maximum(max(100.0, 2.0 * design), H_tot * temp_range + 2.0 * peak_gain)
+        # The bound must exceed any hourly load, including the reheat after a
+        # setback, so it spans the widest indoor-outdoor difference of the
+        # period (with a factor 3 for the transient through the mass).
+        temp_range = max(
+            0.1,
+            float(np.max(self.bT_comf_ub)) - float(np.min(T_e_list)),
+            float(np.max(T_e_list)) - float(np.min(self.bT_comf_lb)),
+        )
+        peak_gain = np.abs(Q_air_list) + np.abs(Q_surface_list) + np.abs(Q_mass_list)
+        M_array = np.maximum(max(100.0, 2.0 * design), 3.0 * H_tot * temp_range + 2.0 * peak_gain)
 
         milp_meta = {
             "n": n,
@@ -1381,175 +1403,133 @@ class ModelBUEM:
         logger.debug("[MILP] shutil.which -> cbc: %s, glpsol: %s", cbc_path, glpsol_path)
         logger.debug("[MILP] cvxpy.installed_solvers(): %s", cp.installed_solvers())
 
-        # prefer cvxpy enumerated solvers if available
-        if "CBC" in cp.installed_solvers():
-            return cp.CBC, cbc_path, glpsol_path
-        if "GLPK_MI" in cp.installed_solvers():
-            return cp.GLPK_MI, cbc_path, glpsol_path
+        # Prefer a MILP-capable solver that cvxpy drives directly. HiGHS ships
+        # with cvxpy's own dependencies, so it is normally present.
+        installed = cp.installed_solvers()
+        for name in ("HIGHS", "GUROBI", "CBC", "GLPK_MI", "SCIP"):
+            if name in installed:
+                return getattr(cp, name), cbc_path, glpsol_path
 
         # otherwise return None and discovered executable paths for external solver usage
         return None, cbc_path, glpsol_path
 
-    def _build_and_solve_milp(self, milp_meta):
+    def _build_and_solve_milp(self, A_eq, b_eq, milp_meta):
         """
         Build and solve the MILP formulation (experimental).
 
-        Separates heating (``Q_heat ≥ 0``) and cooling (``Q_cool ≥ 0``) with a
-        binary indicator ``y`` and big-M constraints to prevent simultaneous
-        heating and cooling.  Objective: ``min Σ (Q_heat + Q_cool)``.
+        Uses the same network equations as the LP and the direct solve (the
+        equality system ``A_eq x = b_eq`` over ``x = [T_air, T_m, T_sur,
+        Q_HC]`` from :meth:`_addConstraints`, so every mass scheme and
+        comfort-control mode is supported), and splits the delivered power
+        into ``Q_HC = Q_heat - Q_cool`` with ``Q_heat, Q_cool >= 0``. A binary
+        indicator ``y`` and big-M bounds forbid heating and cooling in the
+        same hour. Objective: ``min sum(Q_heat + Q_cool)``. With a dead band
+        the optimum already has one of the two at zero, so the binaries only
+        make that explicit; the loads equal those of the LP.
 
-        Uses cvxpy's built-in MILP solver if available; otherwise falls back to
-        PuLP + external CBC executable.
+        Uses a MILP solver available to cvxpy (HiGHS, Gurobi, CBC, GLPK_MI or
+        SCIP); otherwise falls back to PuLP with an external CBC executable.
 
         Parameters
         ----------
+        A_eq, b_eq
+            Network equality system from :meth:`_addConstraints`.
         milp_meta : dict
-            Parameter bundle from :meth:`_addConstraints` containing
-            conductances, gain arrays, temperature arrays, and big-M values.
+            Parameter bundle from :meth:`_addConstraints`; ``n``,
+            ``scheme`` and the big-M values ``M_array`` are used here.
         """
         n = int(milp_meta["n"])
-        H_is = float(milp_meta["H_is"])
-        H_ms = float(milp_meta["H_ms"])
-        H_windows = float(milp_meta["H_windows"])
-        H_ve = float(milp_meta["H_ve"])
-        H_tot = float(milp_meta["H_tot"])
-        # H_tr_em: opaque-only mass-to-exterior conductance (ISO 13790)
-        H_tr_em = float(milp_meta.get("H_tr_em", H_tot))  # fallback to H_tot for old milp_meta
-        C_m = float(milp_meta["C_m"])
-        step = float(milp_meta["step"])
-        Q_air = np.asarray(milp_meta["Q_air"])
-        Q_surface = np.asarray(milp_meta["Q_surface"])
-        T_e = np.asarray(milp_meta["T_e"])
-        M_array = np.asarray(milp_meta.get("M_array", None))
-        if M_array is None:
-            M_array = np.full(n, float(milp_meta.get("M", 1e4)))
-
-        # build cvxpy model variables (preferred)
-        T_air = cp.Variable(n)
-        T_m = cp.Variable(n)
-        T_sur = cp.Variable(n)
-        Q_heat = cp.Variable(n, nonneg=True)
-        Q_cool = cp.Variable(n, nonneg=True)
-        y = cp.Variable(n, boolean=True)
-
-        constraints = []
-        for i in range(n):
-            constraints.append(
-                (H_is + H_ve) * T_air[i] - H_is * T_sur[i]
-                - Q_heat[i] + Q_cool[i]
-                == Q_air[i] + H_ve * T_e[i]
-            )
-            constraints.append(
-                (H_is + H_ms + H_windows) * T_sur[i]
-                - H_is * T_air[i] - H_ms * T_m[i]
-                == Q_surface[i] + H_windows * T_e[i]
-            )
-            if i == 0:
-                constraints.append(T_m[0] == self.T_set)
-            elif i < n - 1:
-                constraints.append(
-                    (-C_m / step - H_ms - H_tr_em) * T_m[i]
-                    + (C_m / step) * T_m[i + 1]
-                    + H_ms * T_sur[i]
-                    == -H_tr_em * T_e[i]
-                )
-            else:
-                constraints.append(T_m[n - 1] - T_m[0] == 0)
-            constraints.append(T_air[i] >= self.bT_comf_lb[i])
-            constraints.append(T_air[i] <= self.bT_comf_ub[i])
-            Mi = float(M_array[i])
-            constraints.append(Q_heat[i] <= Mi * y[i])
-            constraints.append(Q_cool[i] <= Mi * (1 - y[i]))
-
-        objective = cp.Minimize(cp.sum(Q_heat + Q_cool))
-        prob = cp.Problem(objective, constraints)
+        M_array = np.asarray(milp_meta["M_array"], dtype=float)
+        w_air = self._control_air_weight()
+        lb = np.asarray(self.bT_comf_lb, dtype=float)
+        ub = np.asarray(self.bT_comf_ub, dtype=float)
 
         solver_enum, cbc_path, _glpsol_path = self._ensure_milp_solver()
 
         if solver_enum is not None:
-            # let cvxpy solve with its solver enum
+            x = cp.Variable(4 * n)
+            q_heat = cp.Variable(n, nonneg=True)
+            q_cool = cp.Variable(n, nonneg=True)
+            y = cp.Variable(n, boolean=True)
+            t_ctrl = w_air * x[0:n] + (1.0 - w_air) * x[2*n:3*n]
+            constraints = [
+                A_eq @ x == b_eq,
+                x[3*n:4*n] == q_heat - q_cool,
+                t_ctrl >= lb,
+                t_ctrl <= ub,
+                q_heat <= cp.multiply(M_array, y),
+                q_cool <= cp.multiply(M_array, 1 - y),
+            ]
+            prob = cp.Problem(cp.Minimize(cp.sum(q_heat + q_cool)), constraints)
             prob.solve(solver=solver_enum, verbose=False)
             if prob.status not in ["optimal", "optimal_inaccurate"]:
                 raise RuntimeError(f"MILP solve failed (status={prob.status})")
-            self.T_air = np.asarray(T_air.value).astype(float)
-            self.T_m = np.asarray(T_m.value).astype(float)
-            self.T_sur = np.asarray(T_sur.value).astype(float)
-            self.Q_heat = np.asarray(Q_heat.value).astype(float)
-            self.Q_cool = np.asarray(Q_cool.value).astype(float)
+            x_val = np.asarray(x.value, dtype=float)
         else:
-            # fallback: use PuLP + cbc executable
-            try:
-                import pulp
-            except ImportError:
-                raise RuntimeError(
-                    "No cvxpy MILP solver available and PuLP"
-                    " not installed. Install pulp (pip install pulp)."
-                )
+            x_val = self._solve_milp_pulp(A_eq, b_eq, n, M_array, w_air, lb, ub, cbc_path)
 
-            if not cbc_path:
-                raise RuntimeError(
-                    "No CBC executable found and cvxpy has no MILP solver"
-                    " interface. Set BUEM_CBC_EXE in .env or install a"
-                    " cvxpy-supported solver."
-                )
-
-            # build PuLP model (same constraints)
-            prob_pulp = pulp.LpProblem("buem_milp", pulp.LpMinimize)
-            T_air_p = [pulp.LpVariable(f"T_air_{i}", lowBound=None, upBound=None, cat="Continuous") for i in range(n)]
-            T_m_p = [pulp.LpVariable(f"T_m_{i}", lowBound=None, upBound=None, cat="Continuous") for i in range(n)]
-            T_sur_p = [pulp.LpVariable(f"T_sur_{i}", lowBound=None, upBound=None, cat="Continuous") for i in range(n)]
-            Q_heat_p = [pulp.LpVariable(f"Q_heat_{i}", lowBound=0, cat="Continuous") for i in range(n)]
-            Q_cool_p = [pulp.LpVariable(f"Q_cool_{i}", lowBound=0, cat="Continuous") for i in range(n)]
-            y_p = [pulp.LpVariable(f"y_{i}", cat="Binary") for i in range(n)]
-
-            for i in range(n):
-                prob_pulp += (
-                    (H_is + H_ve) * T_air_p[i] - H_is * T_sur_p[i]
-                    - Q_heat_p[i] + Q_cool_p[i]
-                    == Q_air[i] + H_ve * T_e[i]
-                )
-                prob_pulp += (
-                    (H_is + H_ms + H_windows) * T_sur_p[i]
-                    - H_is * T_air_p[i] - H_ms * T_m_p[i]
-                    == Q_surface[i] + H_windows * T_e[i]
-                )
-                if i == 0:
-                    prob_pulp += (T_m_p[0] == self.T_set)
-                elif i < n - 1:
-                    prob_pulp += (
-                        (-C_m / step - H_ms - H_tr_em) * T_m_p[i]
-                        + (C_m / step) * T_m_p[i+1]
-                        + H_ms * T_sur_p[i]
-                        == -H_tr_em * T_e[i]
-                    )
-                else:
-                    prob_pulp += (T_m_p[n-1] - T_m_p[0] == 0)
-                prob_pulp += (T_air_p[i] >= self.bT_comf_lb[i])
-                prob_pulp += (T_air_p[i] <= self.bT_comf_ub[i])
-                Mi = float(M_array[i])
-                prob_pulp += (Q_heat_p[i] <= Mi * y_p[i])
-                prob_pulp += (Q_cool_p[i] <= Mi * (1 - y_p[i]))
-
-            prob_pulp += pulp.lpSum([Q_heat_p[i] + Q_cool_p[i] for i in range(n)])
-            # Use PULP_CBC_CMD without explicit path (we already added the cbc dir to PATH).
-            # Passing path to PULP_CBC_CMD may raise "Use COIN_CMD if you want to set a path".
-            # If you prefer passing a path, use pulp.COIN_CMD(path=cbc_path) instead.
-            solver_cmd = pulp.PULP_CBC_CMD(msg=False)
-            res = prob_pulp.solve(solver_cmd)
-            status = pulp.LpStatus[res] if isinstance(res, int) else pulp.LpStatus.get(res, res)
-            if status not in ("Optimal", "optimal"):
-                raise RuntimeError(f"PuLP/CBC solve failed: status={status}")
-
-            self.T_air = np.array([v.value() for v in T_air_p], dtype=float)
-            self.T_m = np.array([v.value() for v in T_m_p], dtype=float)
-            self.T_sur = np.array([v.value() for v in T_sur_p], dtype=float)
-            self.Q_heat = np.array([v.value() for v in Q_heat_p], dtype=float)
-            self.Q_cool = np.array([v.value() for v in Q_cool_p], dtype=float)
-
-        self.heating_load = np.maximum(0.0, self.Q_heat)
-        self.cooling_load = -np.maximum(0.0, self.Q_cool)
+        self.T_air = x_val[0:n]
+        self.T_m = x_val[n:2*n]
+        if milp_meta["scheme"] == "cn":
+            # T_m holds end-of-hour states; report the hourly mean node value.
+            self.T_m = 0.5 * (self.T_m + np.roll(self.T_m, 1))
+        self.T_sur = x_val[2*n:3*n]
+        self.Q_HC = x_val[3*n:4*n].copy()
+        self.Q_HC[np.abs(self.Q_HC) < 1e-3] = 0.0
+        self.heating_load = np.maximum(0.0, self.Q_HC)
+        self.cooling_load = np.minimum(0.0, self.Q_HC)
+        self.window_vent_load = np.zeros(n)
 
         self._readResults()
+
+    @staticmethod
+    def _solve_milp_pulp(A_eq, b_eq, n, M_array, w_air, lb, ub, cbc_path):
+        """Solve the MILP of :meth:`_build_and_solve_milp` with PuLP + CBC.
+
+        Returns the solution vector ``x = [T_air, T_m, T_sur, Q_HC]``.
+        """
+        try:
+            import pulp
+        except ImportError:
+            raise RuntimeError(
+                "No cvxpy MILP solver available and PuLP"
+                " not installed. Install pulp (pip install pulp)."
+            )
+        if not cbc_path:
+            raise RuntimeError(
+                "No CBC executable found and cvxpy has no MILP solver"
+                " interface. Set BUEM_CBC_EXE in .env or install a"
+                " cvxpy-supported solver."
+            )
+
+        prob = pulp.LpProblem("buem_milp", pulp.LpMinimize)
+        x = [pulp.LpVariable(f"x_{j}", cat="Continuous") for j in range(4 * n)]
+        q_heat = [pulp.LpVariable(f"Q_heat_{i}", lowBound=0) for i in range(n)]
+        q_cool = [pulp.LpVariable(f"Q_cool_{i}", lowBound=0) for i in range(n)]
+        y = [pulp.LpVariable(f"y_{i}", cat="Binary") for i in range(n)]
+
+        A = csr_matrix(A_eq)
+        for r in range(A.shape[0]):
+            start, end = A.indptr[r], A.indptr[r + 1]
+            prob += pulp.lpSum(
+                float(v) * x[int(c)] for c, v in zip(A.indices[start:end], A.data[start:end], strict=True)
+            ) == float(b_eq[r])
+        for i in range(n):
+            t_ctrl = w_air * x[i] + (1.0 - w_air) * x[2 * n + i]
+            prob += x[3 * n + i] == q_heat[i] - q_cool[i]
+            prob += t_ctrl >= float(lb[i])
+            prob += t_ctrl <= float(ub[i])
+            prob += q_heat[i] <= float(M_array[i]) * y[i]
+            prob += q_cool[i] <= float(M_array[i]) * (1 - y[i])
+        prob += pulp.lpSum(q_heat[i] + q_cool[i] for i in range(n))
+
+        # PULP_CBC_CMD finds the executable on PATH (the CBC directory was
+        # added there by _ensure_milp_solver).
+        res = prob.solve(pulp.PULP_CBC_CMD(msg=False))
+        status = pulp.LpStatus[res] if isinstance(res, int) else pulp.LpStatus.get(res, res)
+        if status not in ("Optimal", "optimal"):
+            raise RuntimeError(f"PuLP/CBC solve failed: status={status}")
+        return np.array([v.value() for v in x], dtype=float)
 
     def prepare(self):
         """Validate the configuration and assemble the 5R1C network.
@@ -1647,15 +1627,19 @@ class ModelBUEM:
             # Window opening is a choice per hour, formulated in the LP only.
             logger.info("n_air_window_max > 0: window ventilation is solved with method='lp'.")
             method = "lp"
+        if method != "iso" and self._power_limits() != (None, None):
+            raise ValueError(
+                "max_heating_power/max_cooling_power are applied by the direct "
+                "solve only (method='iso', without window ventilation); the LP "
+                "and MILP hold the comfort band as a hard constraint."
+            )
         if method == "milp" and H_window > 0:
             raise ValueError(
                 "n_air_window_max (window ventilation) is only implemented "
                 "in the LP path; use method='lp' or set it to 0."
             )
         if method == "milp":
-            if milp_meta["scheme"] != "euler" or self._control_air_weight() != 1.0:
-                raise ValueError("The MILP path supports only mass_scheme='euler' and comfort_control='air'.")
-            return self._build_and_solve_milp(milp_meta)
+            return self._build_and_solve_milp(A_eq, b_eq, milp_meta)
         if method == "iso":
             return self._solve_iso(milp_meta, initial=initial, warmup_hours=warmup_hours)
 
@@ -1706,6 +1690,29 @@ class ModelBUEM:
     # indoor temperature is at least this much above the outdoor air.
     WINDOW_MIN_DT_K = 1.0
 
+    def _power_limits(self) -> tuple[float | None, float | None]:
+        """Available heating and cooling power [kW] (ISO 13790 C.4.3).
+
+        ``cfg['max_heating_power']``: a number [kW], ``"design"`` for the
+        design heat load of :meth:`calcDesignHeatLoad`, or ``None``
+        (default, unlimited). ``cfg['max_cooling_power']``: a number [kW] or
+        ``None``. Unlimited power gives the energy need of EN ISO 13790; a
+        limit makes the zone temperature leave the comfort band whenever the
+        need exceeds it, e.g. during the reheat after a setback.
+        """
+        heat = self.cfg.get("max_heating_power")
+        if isinstance(heat, str):
+            if heat.lower() != "design":
+                raise ValueError(f"max_heating_power must be a number, 'design' or None, got {heat!r}")
+            heat = self.calcDesignHeatLoad()
+        cool = self.cfg.get("max_cooling_power")
+        heat = None if heat is None else float(heat)
+        cool = None if cool is None else float(cool)
+        for name, value in (("max_heating_power", heat), ("max_cooling_power", cool)):
+            if value is not None and value < 0:
+                raise ValueError(f"{name} must be >= 0, got {value}")
+        return heat, cool
+
     def _solve_iso(self, meta: dict, *, initial: str | float = "periodic",
                    warmup_hours: int = 0) -> None:
         """Solve with the direct ISO 13790 Annex C.4 procedure.
@@ -1722,6 +1729,7 @@ class ModelBUEM:
             H_ve=meta["H_ve"], H_is=meta["H_is"], H_w=meta["H_windows"],
             H_ms=meta["H_ms"], H_em=meta["H_tr_em"], C_m=meta["C_m"], dt=meta["step"],
         )
+        max_heating, max_cooling = self._power_limits()
         res = solve_hourly(
             net, meta["Q_air"], meta["Q_surface"], meta["Q_mass"], meta["T_e"],
             self.bT_comf_lb, self.bT_comf_ub,
@@ -1729,6 +1737,8 @@ class ModelBUEM:
             w_air=self._control_air_weight(),
             initial=initial,
             warmup_hours=warmup_hours,
+            max_heating=max_heating,
+            max_cooling=max_cooling,
         )
         self.iso_passes = res.passes
         self.T_air, self.T_sur, self.T_m = res.T_air, res.T_s, res.T_m

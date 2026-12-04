@@ -409,33 +409,39 @@ Thermal Properties
      - Annual energy for domestic hot water normalised by reference floor
        area. Ranges from 10 to 15 kWh/(m²·a) in the German TABULA dataset.
        Still not read anywhere -- superseded in practice by a richer,
-       wired-in path (2026-08-18): ``AttributeBuilder`` calls
+       wired-in path: ``AttributeBuilder`` calls
        ``occupancy.generate_dhw_draws()`` for every residential building
        (not service buildings -- no DHW model there yet), and
        ``ModelBUEM._addDhwCooking()`` converts the resulting hourly liters
        into an additive ``dhw_kWh`` series (``buem.thermal.dhw_cooking``,
        V·ρ·c·ΔT, ΔT=30.8 K -- real EN 12831-3 operating-condition
        temperatures) plus a CBS-ratio-derived ``cooking_gas_kWh`` --
-       both post-processed *after* the 5R1C solve, never part of it. See
-       ``.claude/dhw_cooking_heat_handoff.md`` for the full method and
-       sourcing.
+       both post-processed *after* the 5R1C solve, never part of it.
 
-   * - ``design_T_min`` — outdoor design temperature [°C] from TABULA ``Theta_e``
-     - Used for peak heating load sizing.  Default −12 °C (German DIN 4710).
+   * - ``design_T_min`` — design outdoor temperature [°C]
+     - National design outdoor temperature for the design heat load
+       (``calcDesignHeatLoad``): −10 °C for NL (national annex to
+       EN 12831-1), −12 °C otherwise. Not taken from TABULA: its
+       ``Theta_e`` is the mean outdoor temperature of the heating season,
+       an input of the seasonal method.
 
-   * - ``F_red_htr`` — heating reduction factor (0–1) from TABULA ``F_red_htr1``
-     - Reduces transmission losses for unheated adjacent spaces (stairwells,
-       corridors).  Default 1.0 (no reduction).  German data: 0.85–0.95.
+   * - ``F_red_htr`` — intermittency factor (0–1), TABULA ``F_red_htr1``
+     - A seasonal-method correction for intermittent heating (ISO 13790
+       §13.2.2). The hourly solve represents intermittency through its
+       hourly set-points, so the mappers pass 1.0 (no reduction).
+
+   * - ``delta_U_tb`` — thermal-bridge surcharge [W/(m²K)], TABULA
+       ``delta_U_ThermalBridging_Original`` (as-built variant) or
+       ``_Refurbished`` (refurbishment variants)
+     - Added to every envelope element's U-value, weighted by its
+       ``b_transmission``. All Dutch TABULA rows give 0.
 
    * - ``comfortT_lb`` / ``comfortT_ub`` — indoor comfort dead-band [°C]
-     - Not taken from the matched archetype. buem applies its own default
-       band of 18–21 °C (``building_registry.DEFAULT_COMFORT_T_LB`` /
-       ``DEFAULT_COMFORT_T_UB``), representing *observed occupant
-       behavior* rather than a standardized calculation setpoint: real
-       households heat to a lower average indoor temperature than
-       reference calculations assume, a documented cause of calculated
-       demand exceeding metered consumption. TABULA's ``theta_i`` is that
-       standardized setpoint — and is a constant 20 °C across every Dutch
+     - Not taken from the matched archetype. buem's defaults follow
+       EN 16798-1:2019 Table B.2, category II residential: 20 °C heating
+       and 26 °C cooling as operative temperature, with the
+       ``night_and_away`` setback profile (``building_registry``).
+       TABULA's ``theta_i`` is a constant 20 °C across every Dutch
        archetype, so it carries no per-building information. Pass explicit
        ``comfortT_lb``/``comfortT_ub`` (scalars, or per-timestep Series
        for a real night/weekend setback schedule) to override.
@@ -474,9 +480,9 @@ TABULA Column Mapping
      - 2.5
 
    * - ``design_T_min``
-     - ``Theta_e``
+     - — (national design value, not ``Theta_e``)
      - °C
-     - −12.0
+     - −10.0 (NL), −12.0
 
    * - ``F_sh_hor``
      - ``F_sh_hor``
@@ -516,7 +522,7 @@ TABULA Column Mapping
    * - ``comfortT_lb``
      - — (not TABULA-derived; see above)
      - °C
-     - 18.0
+     - 20.0
 
    * - per-element ``U``
      - ``U_Wall_1/2/3``, ``U_Roof_1/2``, ``U_Floor_1/2``, ``U_Window_1``, ``U_Door_1``

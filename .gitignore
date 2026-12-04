@@ -109,3 +109,5 @@ CLAUDE.md
 # editable u_value_reference.csv) is open in a spreadsheet, and left behind
 # on a crash. Never part of the dataset.
 .~lock.*#
+# Conversion markers beside the (ignored) region TABULA tables
+*.surface_resistances

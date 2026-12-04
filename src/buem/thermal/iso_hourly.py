@@ -104,7 +104,7 @@ def _system(net: Network5R1C, scheme: str) -> tuple[np.ndarray, float]:
     return M, k_prev
 
 
-def _one_pass(net, scheme, w_air, Minv, k_prev, series, Tm0):
+def _one_pass(net, scheme, w_air, Minv, k_prev, series, Tm0, q_heat_max=np.inf, q_cool_max=np.inf):
     phi_ia, phi_st, phi_m, T_e, lb, ub = series
     n = len(T_e)
     T_air = np.empty(n)
@@ -135,6 +135,12 @@ def _one_pass(net, scheme, w_air, Minv, k_prev, series, Tm0):
             q = (ub[t] - tc) / k
         else:
             q = 0.0
+        # Available power (ISO 13790 C.4.3 step 5): beyond it the delivered
+        # power is the limit and the zone temperature leaves the band.
+        if q > q_heat_max:
+            q = q_heat_max
+        elif q < -q_cool_max:
+            q = -q_cool_max
         b0 += q
         ta = a00 * b0 + a01 * b1 + a02 * b2
         ts = a10 * b0 + a11 * b1 + a12 * b2
@@ -163,6 +169,8 @@ def solve_hourly(
     warmup_hours: int = 0,
     tol: float = 1e-4,
     max_passes: int = 20,
+    max_heating: float | None = None,
+    max_cooling: float | None = None,
 ) -> HourlyResult:
     """Simulate the period hour by hour with an ideal dead-band controller.
 
@@ -189,6 +197,11 @@ def solve_hourly(
     warmup_hours
         With a numeric ``initial``, simulate this many hours from the end
         of the period first (cyclic weather) and discard them.
+    max_heating, max_cooling
+        Available heating and cooling power [kW] (ISO 13790 C.4.3). In an
+        hour that needs more, the limit is delivered and the controlled
+        temperature falls below ``T_lb`` (rises above ``T_ub``). ``None``:
+        unlimited, the energy-need assumption of the standard.
     """
     arrays = [np.asarray(a, dtype=float) for a in (phi_ia, phi_st, phi_m, T_e, T_lb, T_ub)]
     n = len(arrays[3])
@@ -196,13 +209,19 @@ def solve_hourly(
         raise ValueError("All input series must have the same length.")
     M, k_prev = _system(net, scheme)
     Minv = np.linalg.inv(M)
+    limits = (
+        np.inf if max_heating is None else float(max_heating),
+        np.inf if max_cooling is None else float(max_cooling),
+    )
+    if min(limits) < 0:
+        raise ValueError("max_heating and max_cooling must be >= 0.")
 
     if initial == "periodic":
         tm0 = float(np.mean(arrays[4][:24]))
         passes = 0
         while True:
             passes += 1
-            res = _one_pass(net, scheme, w_air, Minv, k_prev, arrays, tm0)
+            res = _one_pass(net, scheme, w_air, Minv, k_prev, arrays, tm0, *limits)
             tm_end = res[3][-1]
             if abs(tm_end - tm0) < tol or passes >= max_passes:
                 break
@@ -216,8 +235,8 @@ def solve_hourly(
             reps = int(np.ceil(w / n))
             idx = np.arange(n * reps - w, n * reps) % n
             warm = [a[idx] for a in arrays]
-            tm0 = _one_pass(net, scheme, w_air, Minv, k_prev, warm, tm0)[3][-1]
+            tm0 = _one_pass(net, scheme, w_air, Minv, k_prev, warm, tm0, *limits)[3][-1]
         start = tm0
-        res = _one_pass(net, scheme, w_air, Minv, k_prev, arrays, tm0)
+        res = _one_pass(net, scheme, w_air, Minv, k_prev, arrays, tm0, *limits)
     T_air, T_s, T_mbar, T_mend, Q = res
     return HourlyResult(T_air, T_s, T_mbar, T_mend, Q, passes, start)

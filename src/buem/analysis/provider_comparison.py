@@ -46,7 +46,9 @@ def building_attrs_from(building: Building) -> dict:
     """v3-GeoJSON round-trip through the real validator/converter, exactly
     like a live API request -- not a hand-shortcut, so this exercises the
     same conversion path (parent_id/azimuth normalization, TABULA-enum
-    validation, etc.) real traffic does.
+    validation, etc.) real traffic does. Ventilation heat recovery and the
+    thermal-bridge surcharge, which the v3 contract does not carry, are
+    then set from the building's own thermal properties.
 
     Public (not module-private) because ``batch.py`` reuses it too, for
     the same per-building attrs-construction step run once per weather
@@ -61,7 +63,12 @@ def building_attrs_from(building: Building) -> dict:
             f"validation: {[str(e) for e in result.get_errors()]}"
         )
     assert result.validated_data is not None  # guaranteed once is_valid is True
-    return result.validated_data["features"][0]["properties"]["buem"]["building_attributes"]
+    attrs = dict(result.validated_data["features"][0]["properties"]["buem"]["building_attributes"])
+    # Thermal properties the v3 request contract has no field for, set on
+    # the validated attributes so every analysis path models them alike.
+    attrs["eta_ve_rec"] = building.thermal.eta_ve_rec
+    attrs["delta_U_tb"] = building.thermal.delta_U_tb
+    return attrs
 
 
 def run_building_across_providers(

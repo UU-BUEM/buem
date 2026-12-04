@@ -105,7 +105,6 @@ def _cfg(bid: int) -> dict:
     attrs["weather"] = batch._WORKER_WEATHER
     attrs["use_provided_weather"] = True
     attrs["residential_units"] = batch._residential_units(batch._source_row(bid))
-    attrs["eta_ve_rec"] = building.thermal.eta_ve_rec
     attrs["region_code"] = batch._WORKER_REGION_CODE
     merged = AttributeBuilder(payload_attrs=attrs, building_id=str(bid)).build()
     return CfgBuilding(merged).to_cfg_dict()

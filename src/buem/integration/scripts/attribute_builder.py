@@ -940,11 +940,10 @@ class AttributeBuilder:
         equipment_spec = self.merged_attrs.get("equipment", ATTRIBUTE_SPECS["equipment"].default)
 
         try:
-            # floor_area_m2 for occupancy's area-normalized gain component
-            # (occupancy_gains_handoff.md Gap 1) -- residential only stays
-            # None: household archetypes deliberately carry no gain_w_per_m2
-            # (occupancy's own CHANGELOG), so passing a floor area there
-            # would just raise. Non-residential resolves it below.
+            # Occupancy's optional area-normalised gain is not used: the
+            # internal gains are occupant heat (Q_ig) plus the electricity
+            # used in the building (elecLoad), which already contains
+            # lighting and equipment.
             floor_area_m2: float | None = None
 
             # Second household generated only for a fractional occupancy
@@ -1043,14 +1042,12 @@ class AttributeBuilder:
                         "occupancy service-building type."
                     ) from exc
                 result = service.to_result()
-                # A_ref is in REQUIRED_FROM_CALLER, so merged_attrs always has a
-                # real value here -- but it may still be the flat 100.0
-                # placeholder `_convert_v3_to_v2` substitutes when a v3 client
-                # omits A_ref, not the true geometry-derived floor area
-                # CfgBuilding computes afterwards. All 8 service-building
-                # types carry a gain_w_per_m2, so this is safe to pass
-                # unconditionally for the service-building branch.
-                floor_area_m2 = float(self.merged_attrs.get("A_ref", ATTRIBUTE_SPECS["A_ref"].default))
+                # floor_area_m2 stays None: occupancy's area-normalised gain
+                # (gain_w_per_m2, a lighting/equipment power density) is a
+                # second estimate of the heat that elecLoad already carries,
+                # since all electricity used in the building ends up as
+                # internal heat and the model adds elecLoad to the gains.
+                # Passing it would count lighting and equipment twice.
                 # No DHW model for service buildings yet -- the signals
                 # generate_dhw_draws() consumes are household-specific.
                 dhw_liters = None

@@ -126,3 +126,48 @@ def test_bundled_reference_tables_cover_every_occupancy_service_type():
     table = pd.read_csv("src/buem/data/buildings/netherlands/Loenen/service_building_reference.csv", comment="#")
     missing = set(occupancy.SERVICE_BUILDING_TYPES) - set(table["service_building_type"])
     assert not missing, f"service_building_reference.csv is missing rows for {sorted(missing)}"
+
+
+def test_service_window_class_supplies_whole_window_u_and_g():
+    from buem.config.reference_values import resolve_glazing
+
+    spec = spec_from_service_reference(_service_row(U_Window="HR_plus_plus", g_gl_Window=None))
+    glazing = resolve_glazing("HR_plus_plus")
+    assert spec.window_U == pytest.approx(glazing.u_value)
+    assert spec.window_g_gl == pytest.approx(glazing.g_value)
+
+
+def test_service_explicit_g_overrides_window_class():
+    spec = spec_from_service_reference(_service_row(U_Window="single", g_gl_Window=0.7))
+    assert spec.window_g_gl == pytest.approx(0.7)
+
+
+def test_bundled_service_tables_use_glazing_classes_and_nl_design_temperature():
+    for region in ("Loenen", "Heeten"):
+        table = pd.read_csv(
+            f"src/buem/data/buildings/netherlands/{region}/service_building_reference.csv", comment="#",
+        )
+        specs = [spec_from_service_reference(row) for _, row in table.iterrows()]
+        assert all(s.design_T_min == -10.0 for s in specs)
+        # Same era -> same glazing class as the residential reference.
+        single = [s for s, (_, r) in zip(specs, table.iterrows(), strict=True) if r["construction_year_class"] == "NL.01"]
+        assert all(s.window_g_gl == pytest.approx(0.85) for s in single)
+
+
+def test_design_temperature_is_national_not_tabula_theta_e():
+    from buem.buildings.mapping.archetype_spec import design_outdoor_temperature
+
+    row = _tabula_row_with_window_measure(0.0)
+    row["Code_Country"] = "NL"
+    row["Theta_e"] = 6.6  # heating-season mean, not a design value
+    assert spec_from_tabula(row).design_T_min == -10.0
+    assert design_outdoor_temperature("DE") == -12.0
+
+
+@pytest.mark.parametrize("variant, expected", [(1, 0.05), (2, 0.10), (3, 0.10)])
+def test_tabula_thermal_bridging_by_variant(variant, expected):
+    row = _tabula_row_with_window_measure(0.0)
+    row["Number_BuildingVariant"] = variant
+    row["delta_U_ThermalBridging_Original"] = 0.05
+    row["delta_U_ThermalBridging_Refurbished"] = 0.10
+    assert spec_from_tabula(row).delta_U_tb == pytest.approx(expected)

@@ -409,6 +409,29 @@ ATTRIBUTE_SPECS: dict[str, AttributeSpec] = {
             "n_air_use*(1 - eta_ve_rec)). 0 = no heat recovery."
         ),
     ),
+    "delta_U_tb": AttributeSpec(
+        "delta_U_tb", AttributeCategory.FIXED, AttrType.FLOAT, 0.0,
+        doc=(
+            "Thermal-bridge surcharge on the U-value of every envelope element [W/(m2K)] "
+            "(TABULA delta_U_ThermalBridging): H_tb = delta_U_tb * sum(b_tr * A), part of the "
+            "opaque conductance. 0 = thermal bridges not modelled."
+        ),
+    ),
+    "max_heating_power": AttributeSpec(
+        "max_heating_power", AttributeCategory.FIXED, AttrType.STR, None,
+        doc=(
+            "Available heating power (ISO 13790 C.4.3): a number [kW], 'design' for the "
+            "design heat load, or None (default) for unlimited power, i.e. the energy need. "
+            "Applied by the direct solve (solve_method='iso')."
+        ),
+    ),
+    "max_cooling_power": AttributeSpec(
+        "max_cooling_power", AttributeCategory.FIXED, AttrType.FLOAT, None,
+        doc=(
+            "Available cooling power [kW] (ISO 13790 C.4.3); None (default) = unlimited. "
+            "Applied by the direct solve (solve_method='iso')."
+        ),
+    ),
     "sky_radiation": AttributeSpec(
         "sky_radiation", AttributeCategory.FIXED, AttrType.STR, "iso",
         doc=(

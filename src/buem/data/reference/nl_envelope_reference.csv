@@ -6,7 +6,8 @@
 # which takes precedence; an explicit --u-value-overrides path beats both.
 # Resolved by buem.config.reference_values.resolve_envelope_reference().
 #
-# U_Window names a class from glazing_reference.csv rather than carrying a
+# U_Window names a class from glazing_reference.csv (whole-window U_w,
+# EN ISO 10077-1, frame included) rather than carrying a
 # number, so the window U- and g-values stay consistent with each other.
 # A bare number is still accepted.
 #
@@ -29,6 +30,12 @@
 # downward heat flow) m2K/W, as in NTA 8800 Rc calculations of floors above
 # a crawl space. The crawl space itself is represented by the floor's
 # temperature-correction factor b_tr (0.5, TABULA).
+#
+# NL.05 (2006-2014) carries the Rc of the 2012 Bouwbesluit (3.5 wall and
+# floor, 4.0 roof). The legal minimum for 2006-2011 was 2.5; the energy
+# performance coefficient (EPC) requirement of those years usually led to
+# more, so the 2012 values are taken as representative of the class. Use a
+# region u_value_reference.csv to model the earlier part separately.
 #
 construction_year_class,year_range,building_type,U_Wall,U_Roof,U_Floor,U_Window,U_Door,source_archetype
 NL.01,<=1964,SFH,1.887,1.887,1.887,single,3.50,NL.N.SFH.01.Gen.ReEx.001.001

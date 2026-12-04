@@ -283,10 +283,13 @@ def test_summarize_weather_ghi_pairwise_diff_no_nan_across_index_offsets():
 @requires_bundled_workbook
 def test_provider_comparison_end_to_end_building_52203_merra2():
     """Regression guard on the end-to-end figure for building 52203 with
-    the merra-2 provider: 64,792.0 kWh.
+    the merra-2 provider: 67,146 kWh.
 
     This value tracks buem's modeling assumptions and moves when they
-    change deliberately. Most recently (+34.8%, from 48,081.0 kWh), the
+    change deliberately. Most recently (+3.6%, from 64,792.0 kWh), TABULA's
+    thermal-bridge surcharge (delta_U_ThermalBridging, 0.10 W/(m2K) for this
+    archetype) became part of the opaque conductance. Before that
+    (+34.8%, from 48,081.0 kWh), the
     default comfort conditions moved to EN 16798-1 category II (20/26 degC
     operative temperature with the night_and_away setback, previously
     18-21 degC air temperature). Before that (+5.0%, from 45,787.7 kWh),
@@ -326,7 +329,7 @@ def test_provider_comparison_end_to_end_building_52203_merra2():
 
     assert set(results) == {"merra-2"}
     r = results["merra-2"]
-    assert float(r.heating_kW.sum()) == pytest.approx(64792.0, rel=0.01)
+    assert float(r.heating_kW.sum()) == pytest.approx(67146.0, rel=0.01)
     assert len(r.heating_kW) == 8760
 
 
@@ -354,7 +357,7 @@ def test_batch_run_building_52203_merra2_writes_ok_row(tmp_path):
     # Same regression guard as
     # test_provider_comparison_end_to_end_building_52203_merra2 -- see
     # its docstring for when this value legitimately changes.
-    assert row["heating_kWh"] == pytest.approx(64792.0, rel=0.01)
+    assert row["heating_kWh"] == pytest.approx(67146.0, rel=0.01)
 
 
 @requires_bundled_workbook

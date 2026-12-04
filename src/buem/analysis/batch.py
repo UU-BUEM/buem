@@ -248,8 +248,6 @@ def _process_one_building(building_feature_id: int, use_milp: bool) -> dict[str,
         # gains. Results stay whole-building; the per-dwelling division for a
         # per-dwelling reference belongs to the aggregation step.
         attrs["residential_units"] = units
-        # Not part of the v3 request contract: set on the validated attributes.
-        attrs["eta_ve_rec"] = building.thermal.eta_ve_rec
         # Selects this region's own occupants-per-dwelling rows from
         # data/reference/num_persons_by_building_type.csv where the run
         # names a region; None falls back to the country-wide figures.

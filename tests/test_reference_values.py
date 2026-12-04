@@ -70,3 +70,17 @@ def test_gas_conversion_module_constants_match_the_csv():
     values = load_dhw_cooking_constants()
     assert gas_conversion.GAS_CALORIFIC_VALUE_KWH_PER_M3 == values["GAS_CALORIFIC_VALUE_KWH_PER_M3"]
     assert gas_conversion.BOILER_EFFICIENCY_UPPER_VALUE == values["BOILER_EFFICIENCY_UPPER_VALUE"]
+
+
+def test_glazing_u_value_is_whole_window_iso_10077():
+    """u_value is U_w = (1-F_f) U_g + F_f U_f + psi l/A from the row's own
+    centre-of-glass U_g, so it always exceeds U_g for coated glazing and
+    ranks the classes in the same order."""
+    from buem.config.reference_values import load_glazing_table
+
+    table = load_glazing_table()
+    order = ["single", "double_uncoated", "HR", "HR_plus", "HR_plus_plus", "HR_plus_plus_plus"]
+    u_w = [table[name].u_value for name in order]
+    assert u_w == sorted(u_w, reverse=True)
+    assert table["HR_plus_plus"].u_value == pytest.approx(0.7 * 1.10 + 0.3 * 2.0 + 0.08 * 2.5, abs=0.01)
+    assert table["HR_plus_plus"].u_value > 1.10

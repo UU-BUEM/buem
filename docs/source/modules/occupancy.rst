@@ -95,17 +95,14 @@ config passed to ``ModelBUEM``.
    ``.claude/residential/resolved.md``.
 
 .. note::
-   Floor-area-normalized gains (2026-08-07, occupancy v3.1.0+): the
-   service-building branch resolves ``floor_area_m2`` from the request's
-   ``A_ref`` and passes it to ``to_buem_profiles()``, blending an
-   area-driven equipment/lighting component into ``Q_ig`` rather than
-   using occupant count alone. The residential branch always passes
-   ``None`` (household archetypes carry no ``gain_w_per_m2``). One
-   residual caveat: a v3-format request that omits ``A_ref`` gets a flat
-   ``100.0`` placeholder from ``geojson_validator.py``, not the true
-   geometry-derived floor area computed later by ``CfgBuilding`` — a
-   pre-existing, separately tracked issue this inherits rather than
-   introduces. See ``.claude/occupancy_gains_handoff.md`` "Gap 1".
+   Internal gains are the occupants' heat (``Q_ig``) plus the electricity
+   used in the building (``elecLoad``), which ends up as heat. For service
+   buildings buem does not pass ``floor_area_m2`` to ``to_buem_profiles()``:
+   occupancy's area-normalised gain (``gain_w_per_m2``, a lighting and
+   equipment power density) is a second estimate of heat ``elecLoad``
+   already contains, and adding both would count it twice. Lighting and
+   equipment therefore enter only through each service type's equipment
+   table.
 
 .. note::
    ``capacity``/``num_persons``/``archetype`` now also reach a real v3

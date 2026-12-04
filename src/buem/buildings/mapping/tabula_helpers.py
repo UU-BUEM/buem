@@ -271,9 +271,10 @@ def apply_refurbishment_measures(
 
         TABULA states each measure's performance as it stood when the
         typology was published, which can lag the market: NL's standard
-        window measure ``NL.Window.Ins.01`` assumes R = 0.556, i.e.
-        U = 1.8 (HR glazing), while current Dutch stock refurbished to
-        the same energy-label tier typically has HR++ at 1.1-1.2. This
+        window measure ``NL.Window.Ins.01`` assumes R = 0.556, i.e. a
+        whole-window U_w = 1.8, while current Dutch stock refurbished to
+        the same energy-label tier typically has HR++ glazing (U_g 1.1,
+        U_w about 1.6 including the frame, EN ISO 10077-1). This
         corrects the measure itself rather than patching each affected
         archetype, so it applies wherever that measure is used.
 

@@ -272,15 +272,10 @@ class LOD2Mapper:
         # --- roofs ---
         for roof_counter, (_, row) in enumerate(roofs_df.iterrows(), start=1):
             tilt = self._convert_roof_tilt(row["tilt"])
-            # Real azimuth, not a placeholder (fixed 2026-08-18): model_buem
-            # ._calcRadiation() passes every element's own tilt AND azimuth
-            # through pvlib.irradiance.get_total_irradiance() -- roof solar
-            # gain is NOT azimuth-independent in the actual model, so a
-            # hardcoded 0.0 here silently modeled every non-flat German
-            # roof as due-north-facing. The source DB has real azimuth for
-            # 10,732/16,558 (64.8%) of German roof surfaces (checked
-            # directly, not assumed) -- the same negative/NaN "unknown"
-            # sentinel walls already handle is normalised here too.
+            # The roof's own azimuth: plane-of-array irradiance, and so the
+            # roof's solar gain, depends on it for any pitched roof. The
+            # source's negative/NaN "unknown" sentinel is normalised as for
+            # walls.
             roof_azimuth = self._normalise_azimuth(row["azimuth"])
             elements.append(EnvelopeElement(
                 id=f"roof_{roof_counter}",
@@ -322,15 +317,9 @@ class LOD2Mapper:
             "n_storeys": n_storeys,
             "neighbour_status": neighbour_status,
         }
-        # Real (latitude, longitude) from the source row's own geometry,
-        # when available -- previously never wired in here (see
-        # .claude/residential/open.md, found 2026-08-16 via a building
-        # that got weather fetched at the wrong country entirely because
-        # of this exact gap), so every LOD2Mapper-mapped building silently
-        # kept BuildingIdentity's class default (52.0, 5.0) regardless of
-        # its real location. Harmless while it was combined with "no NL
-        # building could be mapped at all" (no TABULA match); closing it
-        # now that TABULA matching makes that combination possible.
+        # (latitude, longitude) from the source row's own geometry, so the
+        # weather is fetched for the building's real location rather than
+        # BuildingIdentity's class default.
         latlon = geometry_utils.building_lat_lon(bldg_row)
         if latlon is not None:
             identity_kwargs["latitude"], identity_kwargs["longitude"] = latlon
@@ -342,6 +331,7 @@ class LOD2Mapper:
             n_air_infiltration=spec.n_air_infiltration,
             n_air_use=n_air_use,
             eta_ve_rec=spec.eta_ve_rec,
+            delta_U_tb=spec.delta_U_tb,
             c_m=spec.c_m,
             h_room=spec.h_room,
             F_sh_hor=spec.F_sh_hor,

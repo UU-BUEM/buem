@@ -77,7 +77,11 @@ class ThermalProperties:
     comfortT_ub : float
         Cooling setpoint — indoor comfort upper bound [°C].
     design_T_min : float
-        Outdoor design temperature for peak load sizing [°C].
+        Outdoor design temperature of the design heat load [°C].
+    eta_ve_rec : float
+        Ventilation heat-recovery efficiency (0 = none).
+    delta_U_tb : float
+        Thermal-bridge surcharge on every envelope U-value [W/(m²K)].
     F_sh_hor : float
         Horizontal shading reduction factor (0–1).
     F_sh_vert : float
@@ -114,6 +118,7 @@ class ThermalProperties:
     q_w_nd: float | None = None
     F_red_htr: float = 1.0
     eta_ve_rec: float = 0.0
+    delta_U_tb: float = 0.0
 
 
 @dataclass

@@ -7,6 +7,85 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.8.0] - 2026-12-04
+
+Model results change for windows (all buildings with a named glazing class)
+and for service buildings; see "Fixed". All 1,335 residential Loenen
+buildings, MERRA-2 2018, default model (step S7 of
+`validation/NL/tabula/iso_conformance/population_loenen_summary.csv`,
+rerun): heating 45.5 -> 45.3 GWh (−0.4%), cooling 2.34 -> 2.21 GWh
+(−5.5%), buem/TABULA 1.064 -> 1.065, buem/CBS 2.726 -> 2.712. Single glazing
+loses less (U_w 4.66 instead of 5.2) and HR++ more (1.57 instead of 1.10),
+which nearly cancels for heating. Every step of that table is rerun with
+the current window values, so its S0 row is no longer exactly v6.6.1
+(heating +0.2%).
+
+### Fixed
+
+- **Window U-values are whole-window values.** `glazing_reference.csv`
+  gave the centre-of-glass U_g for the coated classes (HR++ 1.10) while the
+  model uses each window's U as the whole-window conductance, and TABULA's
+  own window values and refurbishment measures are whole-window values.
+  `u_value` is now U_w of EN ISO 10077-1 (frame fraction 0.30 as in TABULA,
+  wood/PVC frame U_f 2.0, spacer psi_g of Annex E): single 4.66, double
+  2.78, HR 2.10, HR+ 1.81, HR++ 1.57, HR+++ 0.98 W/(m²K); the glass value
+  is kept as `u_g`. The Loenen and Heeten window-measure override
+  (`NL.Window.Ins.01`, HR++) moves from R 0.870 (U 1.15) to R 0.637
+  (U_w 1.57).
+- **Service-building internal gains counted lighting and equipment
+  twice.** occupancy's per-m² lighting/equipment gain was added to `Q_ig`
+  on top of `elecLoad`, which already contains that electricity. buem no
+  longer passes the floor area, so the gains are occupant heat plus the
+  electricity used.
+- **Service-building windows**: the Loenen and Heeten service tables now
+  name the same glazing class per era as the residential table (U_w and
+  g together); previously every era had g = 0.60, single glazing included,
+  and 1975-1991 was single-glazed.
+- **Design outdoor temperature** was taken from TABULA `Theta_e`, the mean
+  outdoor temperature of the heating season (6.6 °C in NL). It is now the
+  national design value (NL −10 °C, national annex to EN 12831-1; −12 °C
+  elsewhere). Affects `calcDesignHeatLoad()` and the reported
+  `design_T_min` only, not the energy need.
+- **`provider_comparison` ignored ventilation heat recovery.** The
+  attributes the v3 contract does not carry (`eta_ve_rec`, now also
+  `delta_U_tb`) were added by each analysis path separately and
+  `run_building_across_providers` did not; `building_attrs_from` now sets
+  them for every path. German regression building 52203: 64,792 ->
+  67,146 kWh (+3.6%, thermal bridges, ΔU_tb 0.10).
+- **MILP path** (`method="milp"`, `buem run --milp`): its mass-node
+  equation had the conductance terms with the wrong sign against the
+  capacity term, omitted the gains to the mass node and fixed the
+  start temperature. It now uses the LP's network equations and gives the
+  LP's loads (all mass schemes and comfort-control modes, setback
+  included), solved with HiGHS when no other MILP solver is installed.
+
+### Added
+
+- **Available heating and cooling power** (ISO 13790 C.4.3):
+  `max_heating_power` (kW, or `"design"` for the design heat load) and
+  `max_cooling_power` (kW). In an hour that needs more, the limit is
+  delivered and the zone temperature leaves the comfort band. Direct solve
+  only; default unlimited (the energy need), so results are unchanged.
+- **Thermal bridges** (`delta_U_tb`): TABULA's
+  `delta_U_ThermalBridging_Original`/`_Refurbished` surcharge on every
+  envelope element, weighted by its b-factor, as part of the opaque
+  conductance. All Dutch TABULA rows give 0, so Dutch results are
+  unchanged. The TABULA seasonal method (`tabula_method`) uses the same
+  b-weighted area and reads the configuration's value.
+- `scripts/nl_tabula_surface_resistance.py` records a conversion in a
+  marker file beside the table and stops, instead of guessing, when the
+  values alone cannot tell whether a table is converted (`--raw` /
+  `--converted`).
+
+### Documentation
+
+- `docs/source/modules/thermal.rst` rewritten for the current model: the
+  direct ISO solve, Crank-Nicolson, the network conductances, EN 16798-1
+  defaults, available power, the steady-state effect of the air-surface
+  conductance and that buem implements ISO 13790, not ISO 52016-1.
+  `buildings.rst`, `netherlands.rst` and `occupancy.rst` corrected for
+  the comfort defaults, `F_red_htr`, `design_T_min` and internal gains.
+
 ## [6.7.0] - 2026-12-04
 
 Model results change, by design: see "Changed" (new comfort defaults) and
